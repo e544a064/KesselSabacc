@@ -1120,20 +1120,18 @@ impl TableScreen {
 		if let Some(event) = &view.last_token_play {
 			if event.seq != self.seen_token_seq {
 				self.seen_token_seq = event.seq;
-				if event.actor != view.you {
-					self.token_fx = Some(TokenFx {
-						seq: event.seq,
-						token: event.token,
-						actor: event.actor,
-						destinations: token_fx_destinations(event),
-						started: now,
-						fly_started: None,
-						impact_started: None,
-						prime_pending: (
-							event.token == ShiftToken::PrimeSabacc && event.prime_value.is_none()
-						),
-					});
-				}
+				self.token_fx = Some(TokenFx {
+					seq: event.seq,
+					token: event.token,
+					actor: event.actor,
+					destinations: token_fx_destinations(event),
+					started: now,
+					fly_started: None,
+					impact_started: None,
+					prime_pending: (
+						event.token == ShiftToken::PrimeSabacc && event.prime_value.is_none()
+					),
+				});
 			} else if let Some(fx) = &mut self.token_fx {
 				if fx.seq == event.seq && fx.prime_pending && event.prime_value.is_some() {
 					fx.prime_pending = false;
@@ -2508,7 +2506,12 @@ fn token_fx_anchor(layout: &Layout, anchor: TokenFxAnchor) -> Option<[f32; 2]> {
 fn token_reveal_anchor(layout: &Layout, actor: PlayerId) -> Option<[f32; 2]> {
 	let metrics = PanelMetrics::from_seat(layout, actor)?;
 	let center = layout.map(metrics.center);
-	Some([center[0], center[1] + layout.sc(metrics.half[1]) + layout.sc(30.0)])
+	let offset = if metrics.compact {
+		layout.sc(metrics.half[1] + 30.0)
+	} else {
+		-layout.sc(metrics.half[1] + 34.0)
+	};
+	Some([center[0], center[1] + offset])
 }
 
 fn token_reveal_badge_center(layout: &Layout, reveal_center: [f32; 2], scale: f32) -> [f32; 2] {
