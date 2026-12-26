@@ -130,7 +130,6 @@ Android is not built in this preview, but the design keeps it in mind:
 - `cargo fmt` is intentionally not used (see `rust-style-differences.md`). The read-only
   gate in `tools/xtask` (`cargo run -p xtask -- style-check`, built with `syn` spans)
   enforces tabs, width >110, imports-before-`mod`, chain layout, signature layout,
-  multi-line condition parentheses and attribute rules; it is clean on itself and has 11
-  fixture tests. At the time of writing it reports **747 errors in the game crates**
-  (mostly the existing chain/long-line layout); that formatting pass has not been applied
-  yet. Clippy also still reports style-level suggestions.
+  multi-line condition parentheses and attribute rules; it has 11 fixture tests and
+  currently reports **0 errors, 0 warnings**. Clippy still reports style-level
+  suggestions (collapsible `if`s, `too_many_arguments` on draw helpers, etc.).
