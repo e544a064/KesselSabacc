@@ -1,0 +1,1580 @@
+use std::f32::consts::PI;
+use std::time::Instant;
+
+use egui::Align2;
+use egui::Color32;
+use egui::Context;
+use egui::RichText;
+use kessel_core::Action;
+use kessel_core::Card;
+use kessel_core::CardKind;
+use kessel_core::DiscardPick;
+use kessel_core::Family;
+use kessel_core::HandEvaluation;
+use kessel_core::HandKind;
+use kessel_core::PileKind;
+use kessel_core::PileSource;
+use kessel_core::PlayerId;
+use kessel_core::PlayerView;
+use kessel_core::RoundSummary;
+use kessel_core::ShiftToken;
+use kessel_core::ViewPhase;
+use kessel_render::Color;
+use kessel_render::Shape;
+
+use crate::art::*;
+use crate::session::SeatDisplay;
+use crate::session::TableKind;
+use crate::session::TableSession;
+
+const BASE_W: f32 = 1000.0;
+const BASE_H: f32 = 640.0;
+
+#[derive(Default)]
+pub struct SceneOut {
+	pub shapes: Vec<Shape>,
+	pub texts: Vec<SceneText>,
+}
+
+pub struct TableScreen {
+	pub session: TableSession,
+	pub leave_requested: bool,
+	token_panel: bool,
+	show_rules: bool,
+	pick_selection: Vec<ShiftToken>,
+	last_token_clicked: Option<ShiftToken>,
+}
+
+impl TableScreen {
+	pub fn new(session: TableSession) -> TableScreen {
+		TableScreen {
+			session,
+			leave_requested: false,
+			token_panel: false,
+			show_rules: false,
+			pick_selection: Vec::new(),
+			last_token_clicked: None,
+		}
+	}
+
+	pub fn poll(&mut self) {
+		self.session.poll();
+	}
+
+	pub fn shutdown(&self) {
+		match &self.session.kind {
+			TableKind::Solo => {}
+			TableKind::Host(handle) => handle.shutdown(),
+			TableKind::Client(handle) => handle.shutdown(),
+		}
+	}
+
+	pub fn render(&mut self, ctx: &Context, out: &mut SceneOut, viewport: [f32; 2]) {
+		let now = Instant::now();
+		let view = self.session.view.clone();
+		let seats = self.session.seats.clone();
+		let page = viewport[0].max(1.0);
+		let page_h = viewport[1].max(1.0);
+		if page < 520.0 || (page < 780.0 && page_h > page) {
+			self.rotate_prompt(ctx, [page, page_h], &view);
+			return;
+		}
+		let layout = Layout::new(&view, [page, page_h]);
+
+		// 1. Scene shapes and the text that floats above them.
+		self.build_scene(out, &layout, &view, &seats, now);
+		let painter = ctx.layer_painter(egui::LayerId::new(
+			egui::Order::Background,
+			egui::Id::unique("table_scene_texts"),
+		));
+		paint_texts(&painter, &out.texts);
+
+		// 2. What kind of interaction is open right now?
+		let connected = self.session.is_connected();
+		let phase = &view.phase;
+		let pick_modal = matches!(phase, ViewPhase::TokenPick) && !view.your_picked;
+		let discard_modal = matches!(phase, ViewPhase::Discard { .. }) && view.active == Some(view.you);
+		let roll_modal = matches!(phase, ViewPhase::TokenRoll { .. }) && view.active == Some(view.you);
+		let reveal_modal = (
+			matches!(phase, ViewPhase::Reveal)
+			&& view.dice_offer.map(|offer| offer.player) == Some(view.you)
+		);
+		let summary_modal = matches!(phase, ViewPhase::RoundEnd | ViewPhase::GameOver);
+		let modal_open = pick_modal || discard_modal || roll_modal || reveal_modal || summary_modal;
+
+		// 3. Pile clicks (only when nothing else is in the way and we are online).
+		if connected && !modal_open && !self.token_panel && !self.show_rules {
+			self.handle_pile_click(ctx, &layout, &view);
+		}
+
+		// 4. HUD and overlays.
+		self.top_bar(ctx, &layout, &view);
+		self.effects_strip(ctx, &layout, &view);
+		self.action_area(ctx, &layout, &view, &seats);
+		self.status_banner(ctx, &layout);
+		self.host_takeover_buttons(ctx, &layout, &seats);
+		if !modal_open {
+			self.token_panel_window(ctx, &layout, &view, &seats);
+			self.rules_window(ctx, &layout);
+		}
+		if pick_modal {
+			self.token_pick_window(ctx, &view, [page, page_h]);
+		}
+		if discard_modal {
+			self.discard_window(ctx, &view, &seats, page);
+		}
+		if roll_modal {
+			self.prime_window(ctx, &view, page);
+		}
+		if reveal_modal {
+			self.reveal_window(ctx, &view, &seats, page);
+		}
+		if summary_modal {
+			self.summary_window(ctx, &view, &seats, page);
+		}
+	}
+
+	fn rotate_prompt(&mut self, ctx: &Context, viewport: [f32; 2], view: &PlayerView) {
+		// Keep the wgpu clear colour alive behind the message.
+		egui::Area::new(egui::Id::unique("rotate_prompt"))
+		. order(egui::Order::Foreground)
+		. fixed_pos([viewport[0] * 0.5 - 150.0, viewport[1] * 0.5 - 70.0])
+		. show(ctx, |ui| {
+			ui.set_width(300.0);
+			ui.vertical_centered(|ui| {
+				ui.label(RichText::new("Rotate your device").size(22.0).strong().color(c32(GOLD)));
+				ui.add_space(8.0);
+				ui
+				. label(
+					RichText::new(
+						"Kessel Sabacc is played in landscape. Widen the window to sit at the table.",
+					)
+					. size(14.0),
+				);
+				ui.add_space(12.0);
+				if ui.add(button_text("Leave table", 16.0)).clicked() {
+					self.leave_requested = true;
+				}
+			});
+		});
+		let _ = view;
+	}
+
+	// ---- scene -------------------------------------------------------------------
+
+	fn build_scene(
+		&self,
+		out: &mut SceneOut,
+		layout: &Layout,
+		view: &PlayerView,
+		seats: &[SeatDisplay],
+		now: Instant,
+	) {
+		let shapes = &mut out.shapes;
+		let texts = &mut out.texts;
+		let s = layout.s;
+		let ui_scale = (s * 1.4).clamp(0.7, 1.6);
+		let w = layout.w;
+		let h = layout.h;
+		let pulse = (
+			((now.duration_since(self.session.last_change).as_secs_f32() * 3.2).sin() * 0.5 + 0.5)
+			. clamp(0.0, 1.0)
+		);
+		let glow = GOLD.with_alpha(0.35 + 0.35 * pulse);
+		let since_change = now.duration_since(self.session.last_change).as_secs_f32();
+		let pop = 1.0 + 0.06 * (1.0 - (since_change / 0.2).clamp(0.0, 1.0)).powi(2);
+
+		// Table felt.
+		shapes.push(Shape::rect([w * 0.5, h * 0.5], [w + 4.0, h + 4.0], 0.0, BG_DARK));
+		shapes.push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.62, h * 0.70], FELT));
+		shapes.push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.54, h * 0.60], FELT_LIGHT.with_alpha(0.55)));
+		shapes.push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.50, h * 0.55], FELT.with_alpha(0.75)));
+		// Faint table ring behind the piles.
+		let ring_center = layout.map([500.0, 316.0]);
+		shapes.push(Shape::ellipse(ring_center, [layout.sc(150.0), layout.sc(74.0)], GOLD.with_alpha(0.07)));
+		shapes.push(Shape::ellipse(ring_center, [layout.sc(144.0), layout.sc(68.0)], FELT.with_alpha(0.9)));
+		let _ = s;
+
+		// Reveal flip animation progress.
+		let flip = (
+			self
+			. session
+			. reveal_started
+			. map(|started| ((now.duration_since(started).as_secs_f32()) / 0.45).clamp(0.0, 1.0))
+			. unwrap_or(1.0)
+		);
+		let flip_squash = -(flip * PI).cos();
+		let revealed_phase = matches!(
+			view.phase,
+			ViewPhase::Reveal | ViewPhase::RoundEnd | ViewPhase::GameOver,
+		);
+
+		// Opponent panels.
+		for slot in &layout.opponents {
+			let player = &view.players[usize::from(slot.player)];
+			let display = seats.get(usize::from(slot.player));
+			let name = display.map(|info| info.name.clone()).unwrap_or_else(|| format!(
+				"Seat {}",
+				slot.player + 1,
+			));
+			let is_active = view.active == Some(slot.player);
+			let panel_center = layout.map(slot.center);
+			let panel_half = [layout.sc(slot.half[0]), layout.sc(slot.half[1])];
+			if is_active {
+				shapes.push(Shape::rect(panel_center, [
+					panel_half[0] * 2.0 + layout.sc(6.0),
+					panel_half[1] * 2.0 + layout.sc(6.0),
+				], layout.sc(18.0), glow));
+			}
+			shapes.push(Shape::rect(panel_center, [
+				panel_half[0] * 2.0,
+				panel_half[1] * 2.0,
+			], layout.sc(16.0), PANEL.with_alpha(if player.eliminated { 0.45 } else { 0.9 })));
+			if is_active {
+				shapes.push(Shape::rect(panel_center, [
+					panel_half[0] * 2.0 - layout.sc(4.0),
+					panel_half[1] * 2.0 - layout.sc(4.0),
+				], layout.sc(14.0), PANEL.with_alpha(0.92)));
+			}
+			// Subtle family ribbons under the name.
+			shapes.push(Shape::rect(
+				[panel_center[0] - panel_half[0] + layout.sc(34.0), panel_center[1] + layout.sc(4.0)],
+				[layout.sc(4.0), panel_half[1] * 2.0 - layout.sc(18.0)],
+				layout.sc(2.0),
+				GOLD.with_alpha(0.20),
+			));
+
+			let name_color = if player.eliminated { TEXT_DIM } else { CREAM };
+			texts.push(SceneText::new([
+				panel_center[0],
+				panel_center[1] - panel_half[1] + layout.sc(17.0),
+			], name.clone(), layout.font(15.0), name_color, Align2::CENTER_CENTER));
+
+			// Cards: small, face down until the reveal.
+			let card_size = [layout.sc(46.0), layout.sc(64.0)];
+			let card_face = player.hand;
+			for index in 0..2usize {
+				let cx = panel_center[0] + (index as f32 - 0.5) * layout.sc(54.0);
+				let cy = panel_center[1] - layout.sc(12.0);
+				let face_up = (
+					revealed_phase
+					&& card_face.is_some()
+					&& !player.eliminated
+					|| (revealed_phase && card_face.is_some() && player.eliminated)
+				);
+				let face = card_face.as_ref().map(|hand| hand[index]);
+				let squash = if revealed_phase && card_face.is_some() { flip_squash } else { 1.0 };
+				draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, None, squash, ui_scale);
+			}
+
+			// Chips / hand pot.
+			let chip_c = [
+				panel_center[0] - layout.sc(58.0),
+				panel_center[1] + panel_half[1] - layout.sc(34.0),
+			];
+			draw_chip_stack(shapes, chip_c, player.chips, layout.sc(8.0), 1.0, GOLD);
+			texts.push(SceneText::new(
+				[panel_center[0] - layout.sc(42.0), panel_center[1] + panel_half[1] - layout.sc(34.0)],
+				format!("{} chips", player.chips),
+				layout.font(12.0),
+				CREAM,
+				Align2::LEFT_CENTER,
+			));
+			let pot_c = [
+				panel_center[0] + layout.sc(24.0),
+				panel_center[1] + panel_half[1] - layout.sc(34.0),
+			];
+			draw_chip_stack(shapes, pot_c, player.hand_pot, layout.sc(8.0), 1.0, Color::rgb(
+				0.45,
+				0.62,
+				0.90,
+			));
+			texts.push(SceneText::new(
+				[panel_center[0] + layout.sc(40.0), panel_center[1] + panel_half[1] - layout.sc(34.0)],
+				format!("pot {}", player.hand_pot),
+				layout.font(12.0),
+				CREAM,
+				Align2::LEFT_CENTER,
+			));
+
+			// Tags: turn, stand, immune, embargo, offline, out.
+			let mut tags: Vec<String> = Vec::new();
+			if player.eliminated {
+				tags.push("OUT".to_string());
+			} else {
+				if (
+					is_active
+					&& matches!(
+						view.phase,
+						ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. }
+					)
+				) {
+					tags.push("TURN".to_string());
+				}
+				if player.in_stand {
+					tags.push("STAND".to_string());
+				}
+				if view.effects.immune.get(usize::from(slot.player)).copied().unwrap_or(false) {
+					tags.push("IMMUNE".to_string());
+				}
+				if view.effects.embargoed.get(usize::from(slot.player)).copied().unwrap_or(false) {
+					tags.push("EMBARGO".to_string());
+				}
+				if (
+					!display.map(|info| info.connected).unwrap_or(true)
+					&& !display.map(|info| info.is_bot).unwrap_or(false)
+				) {
+					tags.push("OFFLINE".to_string());
+				}
+			}
+			let tag_text = if tags.is_empty() { format!(
+				"{} tokens left",
+				player.tokens_left,
+			) } else { tags.join(" - ") };
+			let tag_color = if is_active && !player.eliminated {
+				GOLD
+			} else if player.eliminated {
+				DANGER
+			} else {
+				TEXT_DIM
+			};
+			texts.push(SceneText::new([
+				panel_center[0],
+				panel_center[1] + panel_half[1] - layout.sc(13.0),
+			], tag_text, layout.font(11.0), tag_color, Align2::CENTER_CENTER));
+
+			// Played tokens as tiny badges above the panel's right half? Put them inside below the cards.
+			let played = &player.played_tokens;
+			if !played.is_empty() {
+				let badge_radius = layout.sc(8.5);
+				let width = layout.sc(18.0) * played.len() as f32;
+				let start_x = panel_center[0] - width * 0.5 + badge_radius;
+				let y = panel_center[1] + layout.sc(33.0);
+				for (index, token) in played.iter().enumerate() {
+					let c = [start_x + index as f32 * layout.sc(18.0), y];
+					draw_token_badge(
+						shapes,
+						texts,
+						c,
+						badge_radius,
+						*token,
+						0.95,
+						None,
+						layout.font(8.0).max(6.0),
+					);
+				}
+			}
+		}
+
+		// Center piles.
+		let families = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
+		let kinds = [PileKind::Draw, PileKind::Discard, PileKind::Draw, PileKind::Discard];
+		let names = ["SAND DECK", "SAND DISCARD", "BLOOD DECK", "BLOOD DISCARD"];
+		for (index, slot) in layout.piles.iter().enumerate() {
+			let family = families[index];
+			let kind = kinds[index];
+			let center = layout.map(slot.center);
+			let size = [layout.sc(slot.half[0] * 2.0), layout.sc(slot.half[1] * 2.0)];
+			let source = PileSource { family, kind };
+			let legal = (
+				view.legal_draw(source)
+				&& !matches!(
+					view.phase,
+					ViewPhase::TokenPick | ViewPhase::RoundEnd | ViewPhase::GameOver
+				)
+			);
+			let highlight = if legal { Some(GOLD.with_alpha(0.45 + 0.45 * pulse)) } else { None };
+			let pile = view.piles.family(family);
+			match kind {
+				PileKind::Draw => {
+					if pile.draw_count > 0 {
+						// A second offset card underneath hints at a stack.
+						shapes.push(Shape::rect([
+							center[0] + layout.sc(4.0),
+							center[1] + layout.sc(4.0),
+						], [size[0], size[1]], layout.sc(7.0), Color::rgba(0.0, 0.0, 0.0, 0.4)));
+						let hidden = Card::new(family, CardKind::Number(1));
+						draw_card(
+							shapes,
+							texts,
+							center,
+							size,
+							Some(hidden),
+							false,
+							1.0,
+							highlight,
+							1.0,
+							ui_scale,
+						);
+					} else {
+						empty_pile(shapes, texts, center, size, highlight, layout);
+					}
+					texts.push(SceneText::new([
+						center[0],
+						center[1] + size[1] * 0.5 + layout.sc(15.0),
+					], names[index], layout.font(10.5), TEXT_DIM, Align2::CENTER_CENTER));
+					texts.push(SceneText::new(
+						[center[0], center[1] + size[1] * 0.5 + layout.sc(29.0)],
+						format!("{} cards", pile.draw_count),
+						layout.font(11.5),
+						if legal { GOLD } else { CREAM },
+						Align2::CENTER_CENTER,
+					));
+				}
+				PileKind::Discard => {
+					if let Some(top) = pile.discard_top {
+						shapes.push(Shape::rect([
+							center[0] + layout.sc(4.0),
+							center[1] + layout.sc(4.0),
+						], [size[0], size[1]], layout.sc(7.0), Color::rgba(0.0, 0.0, 0.0, 0.4)));
+						draw_card(
+							shapes,
+							texts,
+							center,
+							size,
+							Some(top),
+							true,
+							1.0,
+							highlight,
+							1.0,
+							ui_scale,
+						);
+					} else {
+						empty_pile(shapes, texts, center, size, highlight, layout);
+					}
+					texts.push(SceneText::new([
+						center[0],
+						center[1] + size[1] * 0.5 + layout.sc(15.0),
+					], names[index], layout.font(10.5), TEXT_DIM, Align2::CENTER_CENTER));
+					texts.push(SceneText::new(
+						[center[0], center[1] + size[1] * 0.5 + layout.sc(29.0)],
+						format!("{} card(s)", pile.discard_count),
+						layout.font(11.5),
+						if legal { GOLD } else { CREAM },
+						Align2::CENTER_CENTER,
+					));
+				}
+			}
+		}
+
+		// My seat panel.
+		let me = &view.players[usize::from(view.you)];
+		let my_panel_center = layout.map([128.0, 520.0]);
+		let my_panel_half = [layout.sc(112.0), layout.sc(84.0)];
+		let my_turn = view.active == Some(view.you);
+		if (
+			my_turn
+			&& matches!(view.phase, ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. })
+		) {
+			shapes.push(Shape::rect(my_panel_center, [
+				my_panel_half[0] * 2.0 + layout.sc(6.0),
+				my_panel_half[1] * 2.0 + layout.sc(6.0),
+			], layout.sc(18.0), glow));
+		}
+		shapes.push(Shape::rect(my_panel_center, [
+			my_panel_half[0] * 2.0,
+			my_panel_half[1] * 2.0,
+		], layout.sc(16.0), PANEL.with_alpha(0.92)));
+		if (
+			my_turn
+			&& matches!(view.phase, ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. })
+		) {
+			shapes.push(Shape::rect(my_panel_center, [
+				my_panel_half[0] * 2.0 - layout.sc(4.0),
+				my_panel_half[1] * 2.0 - layout.sc(4.0),
+			], layout.sc(14.0), PANEL.with_alpha(0.95)));
+		}
+		let my_name = (
+			seats
+			. get(usize::from(view.you))
+			. map(|info| info.name.clone())
+			. unwrap_or_else(|| "You".to_string())
+		);
+		texts.push(SceneText::new([
+			my_panel_center[0],
+			my_panel_center[1] - my_panel_half[1] + layout.sc(17.0),
+		], format!("{my_name} (you)"), layout.font(15.0), CREAM, Align2::CENTER_CENTER));
+		let chip_c = [my_panel_center[0] - layout.sc(80.0), my_panel_center[1] - layout.sc(22.0)];
+		draw_chip_stack(shapes, chip_c, me.chips, layout.sc(10.0), 1.0, GOLD);
+		texts.push(SceneText::new([
+			my_panel_center[0] - layout.sc(60.0),
+			my_panel_center[1] - layout.sc(24.0),
+		], format!("{} chips", me.chips), layout.font(13.0), CREAM, Align2::LEFT_CENTER));
+		let pot_c = [my_panel_center[0] - layout.sc(80.0), my_panel_center[1] + layout.sc(8.0)];
+		draw_chip_stack(shapes, pot_c, me.hand_pot, layout.sc(10.0), 1.0, Color::rgb(0.45, 0.62, 0.90));
+		texts.push(SceneText::new([
+			my_panel_center[0] - layout.sc(60.0),
+			my_panel_center[1] + layout.sc(6.0),
+		], format!("hand pot {}", me.hand_pot), layout.font(13.0), CREAM, Align2::LEFT_CENTER));
+
+		let mut my_tags: Vec<String> = Vec::new();
+		if me.in_stand {
+			my_tags.push("STAND".to_string());
+		}
+		if view.effects.immune.get(usize::from(view.you)).copied().unwrap_or(false) {
+			my_tags.push("IMMUNE".to_string());
+		}
+		if view.effects.embargoed.get(usize::from(view.you)).copied().unwrap_or(false) {
+			my_tags.push("EMBARGOED".to_string());
+		}
+		if view.turn_free_draw {
+			my_tags.push("FREE DRAW".to_string());
+		}
+		if !my_tags.is_empty() {
+			texts.push(SceneText::new([
+				my_panel_center[0],
+				my_panel_center[1] + layout.sc(31.0),
+			], my_tags.join(" - "), layout.font(11.0), GOLD, Align2::CENTER_CENTER));
+		}
+		// Remaining tokens as badges.
+		let token_radius = layout.sc(13.0);
+		let count = view.your_tokens.len();
+		if count > 0 {
+			let spacing = layout.sc(31.0);
+			let start_x = my_panel_center[0] - spacing * (count as f32 - 1.0) * 0.5;
+			let y = my_panel_center[1] + layout.sc(54.0);
+			for (index, token) in view.your_tokens.iter().enumerate() {
+				let c = [start_x + index as f32 * spacing, y];
+				draw_token_badge(
+					shapes,
+					texts,
+					c,
+					token_radius,
+					*token,
+					1.0,
+					None,
+					layout.font(9.5).max(7.0),
+				);
+			}
+		} else {
+			texts.push(SceneText::new([
+				my_panel_center[0],
+				my_panel_center[1] + layout.sc(54.0),
+			], "no shift tokens left", layout.font(11.0), TEXT_DIM, Align2::CENTER_CENTER));
+		}
+		// Played tokens along the left spine of my panel.
+		let mut played_y = my_panel_center[1] + layout.sc(18.0);
+		for token in me.played_tokens.iter().rev().take(3) {
+			draw_token_badge(shapes, texts, [
+				my_panel_center[0] + my_panel_half[0] - layout.sc(18.0),
+				played_y,
+			], layout.sc(9.0), *token, 0.8, None, layout.font(7.5).max(6.0));
+			played_y -= layout.sc(19.0);
+		}
+
+		// My hand: face up, larger. Show a brief pop when the view changed.
+		if let Some(hand) = view.your_hand {
+			for index in 0..2usize {
+				let center = layout.map(layout.my_hand_centers[index]);
+				let base_size = [layout.sc(112.0), layout.sc(156.0)];
+				let active_glow = if my_turn && matches!(view.phase, ViewPhase::Turn) {
+					Some(GOLD.with_alpha(0.18 + 0.15 * pulse))
+				} else {
+					None
+				};
+				let squash = 1.0;
+				let card_size = if index == 0 { [base_size[0] * pop, base_size[1] * pop] } else { base_size };
+				draw_card(
+					shapes,
+					texts,
+					center,
+					card_size,
+					Some(hand[index]),
+					true,
+					1.0,
+					active_glow,
+					squash,
+					ui_scale,
+				);
+			}
+		} else if matches!(view.phase, ViewPhase::TokenPick) {
+			let center = layout.map([500.0, 520.0]);
+			texts.push(SceneText::new(
+				center,
+				"Pick your shift tokens to be dealt in",
+				layout.font(14.0),
+				TEXT_DIM,
+				Align2::CENTER_CENTER,
+			));
+		}
+
+		// Dice displayed over the centre during dice choices.
+		match &view.phase {
+			ViewPhase::Reveal => {
+				if let Some(offer) = view.dice_offer {
+					let c = layout.map([500.0, 316.0]);
+					shapes.push(Shape::rect(c, [
+						layout.sc(170.0),
+						layout.sc(104.0),
+					], layout.sc(18.0), PANEL.with_alpha(0.94)));
+					let die_size = layout.sc(58.0) * pop;
+					draw_die(shapes, [
+						c[0] - layout.sc(36.0),
+						c[1],
+					], die_size, offer.dice[0], 1.0, Some(GOLD.with_alpha(0.5)));
+					draw_die(shapes, [
+						c[0] + layout.sc(36.0),
+						c[1],
+					], die_size, offer.dice[1], 1.0, Some(GOLD.with_alpha(0.5)));
+					let chooser = (
+						seats.get(usize::from(offer.player)).map(|info| info.name.clone()).unwrap_or_default()
+					);
+					texts.push(SceneText::new([c[0], c[1] + layout.sc(40.0)], format!(
+						"{chooser}: Imposter roll ({})",
+						offer.family.name(),
+					), layout.font(11.0), CREAM, Align2::CENTER_CENTER));
+				}
+			}
+			ViewPhase::TokenRoll { dice, .. } => {
+				let c = layout.map([500.0, 316.0]);
+				shapes.push(Shape::rect(c, [
+					layout.sc(170.0),
+					layout.sc(104.0),
+				], layout.sc(18.0), PANEL.with_alpha(0.94)));
+				let die_size = layout.sc(58.0) * pop;
+				draw_die(shapes, [
+					c[0] - layout.sc(36.0),
+					c[1],
+				], die_size, dice[0], 1.0, Some(GOLD.with_alpha(0.5)));
+				draw_die(shapes, [
+					c[0] + layout.sc(36.0),
+					c[1],
+				], die_size, dice[1], 1.0, Some(GOLD.with_alpha(0.5)));
+				texts.push(SceneText::new([
+					c[0],
+					c[1] + layout.sc(40.0),
+				], "Prime Sabacc roll", layout.font(11.0), CREAM, Align2::CENTER_CENTER));
+			}
+			_ => {}
+		}
+	}
+
+	fn handle_pile_click(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		let click = ctx.input(|input| {
+			if input.pointer.primary_released() && !input.pointer.is_decidedly_dragging() {
+				input.pointer.interact_pos()
+			} else {
+				None
+			}
+		});
+		let Some(pos) = click else {
+			return;
+		};
+		if ctx.egui_wants_pointer_input() {
+			return;
+		}
+		let pos = [pos.x, pos.y];
+		let families = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
+		let kinds = [PileKind::Draw, PileKind::Discard, PileKind::Draw, PileKind::Discard];
+		for (index, slot) in layout.piles.iter().enumerate() {
+			let rect = BaseRect { center: slot.center, half: [slot.half[0] + 8.0, slot.half[1] + 10.0] };
+			if layout.hit(rect, pos) {
+				let source = PileSource { family: families[index], kind: kinds[index] };
+				if view.legal_draw(source) {
+					self.session.send(Action::Draw { source });
+				}
+				return;
+			}
+		}
+	}
+
+	// ---- HUD ---------------------------------------------------------------------
+
+	fn top_bar(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		let s = layout.s;
+		let phase_text = match &view.phase {
+			ViewPhase::TokenPick => "TOKEN DRAFT".to_string(),
+			ViewPhase::Turn => {
+				let turns = (
+					view
+					. active
+					. and_then(|id| view.players.get(usize::from(id)))
+					. map(|player| player.turns_taken + 1)
+					. unwrap_or(1)
+				);
+				format!("ROUND {}  TURN {}/3", view.round.max(1), turns.min(3))
+			}
+			ViewPhase::Discard { .. } => format!("ROUND {}  DISCARD", view.round),
+			ViewPhase::TokenRoll { .. } => format!("ROUND {}  PRIME SABACC", view.round),
+			ViewPhase::Reveal => format!("ROUND {}  REVEAL", view.round),
+			ViewPhase::RoundEnd => format!("ROUND {}  SCORED", view.round),
+			ViewPhase::GameOver => "GAME OVER".to_string(),
+		};
+		let font = layout.font(15.0).max(11.0);
+		egui::Area::new(egui::Id::unique("table_top_left"))
+		. order(egui::Order::Middle)
+		. fixed_pos(layout.map([16.0, 10.0]))
+		. show(ctx, |ui| {
+			ui
+			. add(
+				egui::Label::new(RichText::new(phase_text).size(font).strong().color(c32(GOLD)))
+				. wrap_mode(egui::TextWrapMode::Extend),
+			);
+			ui.add(egui::Label::new(RichText::new(format!(
+				"Pot {} credits",
+				view.config.credits_pot(),
+			)).size((font * 0.8).max(10.0)).color(c32(TEXT_DIM))).wrap_mode(egui::TextWrapMode::Extend));
+		});
+		let button_font = layout.font(13.0).max(10.0);
+		egui::Area::new(egui::Id::unique("table_top_right"))
+		. order(egui::Order::Middle)
+		. anchor(Align2::RIGHT_TOP, [-10.0 * s, 8.0 * s])
+		. show(ctx, |ui| {
+			ui.horizontal(|ui| {
+				if ui.add(button_text("Rules", button_font)).clicked() {
+					self.show_rules = !self.show_rules;
+					self.token_panel = false;
+				}
+				if ui.add(button_text("Leave", button_font)).clicked() {
+					self.leave_requested = true;
+				}
+			});
+		});
+	}
+
+	fn effects_strip(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		let mut pills: Vec<String> = Vec::new();
+		let effects = &view.effects;
+		if effects.markdown {
+			pills.push("Markdown".to_string());
+		}
+		if effects.cook_books {
+			pills.push("Cook the Books".to_string());
+		}
+		if effects.major_fraud {
+			pills.push("Major Fraud".to_string());
+		}
+		if let Some(value) = effects.prime_sabacc {
+			pills.push(format!("Prime {value}/{value}"));
+		}
+		for (index, immune) in effects.immune.iter().enumerate() {
+			if *immune {
+				pills.push(format!("Immune: {}", seat_label(view, index as u8)));
+			}
+		}
+		for (index, embargoed) in effects.embargoed.iter().enumerate() {
+			if *embargoed {
+				pills.push(format!("Embargo: {}", seat_label(view, index as u8)));
+			}
+		}
+		if view.config.early_reveal_on_all_stand {
+			pills.push(format!("Early reveal ({}/{})", view.consecutive_stands, view.players.len()));
+		}
+		if pills.is_empty() {
+			return;
+		}
+		let font = layout.font(12.5).max(10.0);
+		egui::Area::new(egui::Id::unique("table_effects"))
+		. order(egui::Order::Middle)
+		. anchor(Align2::CENTER_TOP, [0.0, 8.0 * layout.s])
+		. show(ctx, |ui| {
+			ui.horizontal_wrapped(|ui| {
+				ui.spacing_mut().item_spacing.x = 6.0;
+				for pill in &pills {
+					egui::Frame::new()
+					. fill(Color32::from_rgba_unmultiplied(58, 44, 22, 230))
+					. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+					. corner_radius(egui::CornerRadius::same(9))
+					. inner_margin(egui::Margin::symmetric(8, 3))
+					. show(ui, |ui| {
+						ui.label(RichText::new(pill).size(font).color(c32(GOLD)));
+					});
+				}
+			});
+		});
+	}
+
+	fn action_area(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView, seats: &[SeatDisplay]) {
+		let s = layout.s;
+		let connected = self.session.is_connected();
+		let my_turn = view.active == Some(view.you) && connected;
+		let can_stand = view.legal.contains(&Action::Stand);
+		let can_token = (
+			my_turn
+			&& !view.turn_token_played
+			&& view.legal.iter().any(|action| matches!(action, Action::PlayToken { .. }))
+		);
+		let width = 214.0 * s;
+		let font = layout.font(14.0).max(10.0);
+		let pos = layout.map([768.0, 438.0]);
+		let mut open_tokens = false;
+		egui::Area::new(egui::Id::unique("table_actions"))
+		. order(egui::Order::Middle)
+		. fixed_pos(pos)
+		. show(ctx, |ui| {
+			ui.set_width(width);
+			ui.spacing_mut().item_spacing = egui::vec2(0.0, 8.0 * s);
+			let height = (36.0 * s).max(26.0);
+			let token_label = format!("Shift Tokens ({})", view.your_tokens.len());
+			if (
+				ui
+				. add_enabled(
+					connected,
+					egui::Button::new(RichText::new(token_label).size(font).color(c32(GOLD)))
+					. min_size(egui::vec2(width, height)),
+				)
+				. clicked()
+			) {
+				open_tokens = true;
+			}
+			if (
+				ui
+				. add_enabled(
+					can_stand,
+					egui::Button::new(RichText::new("Stand").size(font)).min_size(egui::vec2(width, height)),
+				)
+				. clicked()
+			) {
+				self.session.send(Action::Stand);
+			}
+			ui.add_space(2.0 * s);
+			let hint = if !connected {
+				"Wait for the connection or leave the table.".to_string()
+			} else if view.phase == ViewPhase::Turn && view.active == Some(view.you) {
+				if can_token {
+					"Play a shift token, tap a lit pile to draw, or Stand.".to_string()
+				} else {
+					"Tap a lit pile to draw, or Stand.".to_string()
+				}
+			} else if view.active == Some(view.you) {
+				match &view.phase {
+					ViewPhase::Discard { .. } => "Choose which card to discard.".to_string(),
+					ViewPhase::TokenRoll { token, .. } => format!("Choose a die for {}.", token.name()),
+					ViewPhase::Reveal => "Choose a die value for your Imposter.".to_string(),
+					_ => String::new(),
+				}
+			} else if let Some(active) = view.active {
+				format!("Waiting for {}...", seat_label_full(view, seats, active))
+			} else {
+				String::new()
+			};
+			ui.label(RichText::new(hint).size((font * 0.86).max(10.0)).color(c32(TEXT_DIM)));
+		});
+		if open_tokens {
+			self.token_panel = !self.token_panel;
+			self.show_rules = false;
+		}
+	}
+
+	fn status_banner(&mut self, ctx: &Context, layout: &Layout) {
+		let Some(status) = self.session.status.clone() else {
+			return;
+		};
+		let font = layout.font(13.0).max(10.5);
+		let show_menu = !self.session.is_connected();
+		egui::Area::new(egui::Id::unique("table_status"))
+		. order(egui::Order::Foreground)
+		. anchor(Align2::CENTER_TOP, [0.0, 42.0 * layout.s])
+		. show(ctx, |ui| {
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(40, 22, 22, 245))
+			. stroke(egui::Stroke::new(1.0, c32(DANGER)))
+			. corner_radius(egui::CornerRadius::same(10))
+			. inner_margin(egui::Margin::symmetric(12, 6))
+			. show(ui, |ui| {
+				ui.horizontal(|ui| {
+					ui.label(RichText::new(status.clone()).size(font).color(c32(CREAM)));
+					if show_menu && ui.add(button_text("Main menu", font)).clicked() {
+						self.leave_requested = true;
+					}
+				});
+			});
+		});
+	}
+
+	/// Host-only controls for seats whose human player dropped: hand the seat to a bot so the table never stalls.
+	fn host_takeover_buttons(&self, ctx: &Context, layout: &Layout, seats: &[SeatDisplay]) {
+		let TableKind::Host(handle) = &self.session.kind else {
+			return;
+		};
+		let offline: Vec<(usize, &SeatDisplay)> = (
+			seats
+			. iter()
+			. enumerate()
+			. skip(1)
+			. filter(|(_, seat)| !seat.is_bot && !seat.connected)
+			. collect()
+		);
+		if offline.is_empty() {
+			return;
+		}
+		let font = layout.font(12.0).max(10.0);
+		egui::Area::new(egui::Id::unique("host_takeover"))
+		. order(egui::Order::Middle)
+		. anchor(Align2::LEFT_TOP, [10.0 * layout.s, 76.0 * layout.s])
+		. show(ctx, |ui| {
+			for (seat, info) in &offline {
+				ui.horizontal(|ui| {
+					ui.label(RichText::new(format!(
+						"{} is offline",
+						info.name,
+					)).size(font).color(c32(DANGER)));
+					if ui.add(button_text("Let a bot play for them", font)).clicked() {
+						handle.replace_with_bot(*seat as u8);
+					}
+				});
+			}
+		});
+	}
+	// ---- windows -----------------------------------------------------------------
+
+	fn token_pick_window(&mut self, ctx: &Context, view: &PlayerView, viewport: [f32; 2]) {
+		let _ = view;
+		let compact = viewport[1] < 520.0;
+		let font = (viewport[0] / 70.0).clamp(11.0, 16.0) * if compact { 0.95 } else { 1.0 };
+		let small = (font * 0.85).max(9.5);
+		let list_font = if compact { (font * 0.88).max(9.5) } else { font };
+		let button_size = egui::vec2(
+			if compact { 190.0 } else { 212.0 },
+			if compact { 20.0 } else { (font * 2.2).max(26.0) },
+		);
+		let row_spacing = if compact { 3.0 } else { 5.0 };
+		egui::Window::new("Draft your Shift Tokens")
+		. collapsible(false)
+		. resizable(false)
+		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+		. show(ctx, |ui| {
+			ui.set_max_width(if compact { 400.0 } else { 470.0 });
+			if compact {
+				ui
+				. label(
+					RichText::new("Pick 3 different tokens. Hidden from opponents, single use this game.")
+					. size(small)
+					. color(c32(TEXT_DIM)),
+				);
+			} else {
+				ui.label(RichText::new("Pick 3 different tokens. They stay hidden from opponents and each can be used once this game.").size(small).color(c32(TEXT_DIM)));
+			}
+			ui.add_space(if compact { 3.0 } else { 6.0 });
+			let list_height = (viewport[1] - 172.0).max(96.0);
+			egui::ScrollArea::vertical().max_height(list_height).show(ui, |ui| {
+				egui::Grid::new("token_pick_grid").num_columns(2).spacing([6.0, row_spacing]).show(ui, |ui| {
+					for (index, token) in ShiftToken::ALL.iter().enumerate() {
+						let selected = self.pick_selection.contains(token);
+						let label = if selected { format!(
+							"[x] {}",
+							token.name(),
+						) } else { format!("[  ] {}", token.name()) };
+						let text = (
+							RichText::new(label)
+							. size(list_font)
+							. color(if selected { c32(GOLD) } else { c32(CREAM) })
+						);
+						if ui.add_sized(button_size, egui::Button::new(text)).clicked() {
+							self.last_token_clicked = Some(*token);
+							if selected {
+								self.pick_selection.retain(|chosen| chosen != token);
+							} else if self.pick_selection.len() < 3 {
+								self.pick_selection.push(*token);
+							} else {
+								self.pick_selection.remove(0);
+								self.pick_selection.push(*token);
+							}
+						}
+						if index % 2 == 1 {
+							ui.end_row();
+						}
+					}
+				});
+			});
+			ui.add_space(if compact { 2.0 } else { 4.0 });
+			let description = self.last_token_clicked.or_else(|| self.pick_selection.last().copied());
+			if let Some(token) = description {
+				ui.label(RichText::new(token.name()).size(small).strong().color(c32(GOLD)));
+				ui.label(RichText::new(token.description()).size(small).color(c32(CREAM)));
+			} else {
+				ui.label(RichText::new("Tap a token to read what it does.").size(small).color(c32(TEXT_DIM)));
+			}
+			ui.add_space(if compact { 3.0 } else { 6.0 });
+			let ready = self.pick_selection.len() == 3;
+			let label = format!("Lock in ({}/3)", self.pick_selection.len());
+			let lock_height = if compact { 24.0 } else { (font * 2.4).max(30.0) };
+			if (
+				ui
+				. add_enabled(
+					ready,
+					egui::Button::new(RichText::new(label).size(font).strong())
+					. min_size(egui::vec2(if compact { 190.0 } else { 200.0 }, lock_height)),
+				)
+				. clicked()
+			) {
+				let tokens = [self.pick_selection[0], self.pick_selection[1], self.pick_selection[2]];
+				self.session.send(Action::PickTokens { tokens });
+			}
+			if self.session.view.your_picked {
+				ui.label(RichText::new("Waiting for the other players...").size(small).color(c32(TEXT_DIM)));
+			}
+		});
+	}
+
+	fn discard_window(&mut self, ctx: &Context, view: &PlayerView, seats: &[SeatDisplay], screen_w: f32) {
+		let _ = seats;
+		let font = (screen_w / 70.0).clamp(11.0, 16.0);
+		let small = (font * 0.88).max(10.0);
+		let family = match &view.phase {
+			ViewPhase::Discard { family, .. } => *family,
+			_ => return,
+		};
+		let drawn = view.pending_draw;
+		let held = view.your_hand.map(|hand| hand[family.index()]);
+		egui::Window::new("Draw: keep or discard?")
+		. collapsible(false)
+		. resizable(false)
+		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+		. show(ctx, |ui| {
+			ui.set_max_width(420.0);
+			if let Some(drawn) = drawn {
+				ui.label(RichText::new(format!(
+					"You drew {}.",
+					card_name(&drawn),
+				)).size(font).color(c32(CREAM)));
+			} else {
+				ui.label(RichText::new("Choose what to discard.").size(font));
+			}
+			ui.add_space(6.0);
+			if let Some(held) = held {
+				ui.label(RichText::new(format!(
+					"Your {} in hand is the {}.",
+					family.name().to_lowercase(),
+					card_name(&held),
+				)).size(small).color(c32(TEXT_DIM)));
+			}
+			ui.add_space(8.0);
+			let height = (font * 2.4).max(30.0);
+			if (
+				ui
+				. add_enabled(
+					drawn.is_some(),
+					egui::Button::new(
+						RichText::new(format!("Discard the drawn {}", family.name().to_lowercase()))
+						. size(font),
+					)
+					. min_size(egui::vec2(360.0, height)),
+				)
+				. clicked()
+			) {
+				self.session.send(Action::Discard { pick: DiscardPick::Drawn });
+			}
+			let keep_label = match held {
+				Some(card) => format!("Keep the drawn card, discard the {}", card_name(&card)),
+				None => "Keep the drawn card".to_string(),
+			};
+			if (
+				ui
+				. add_enabled(
+					drawn.is_some(),
+					egui::Button::new(RichText::new(keep_label).size(font))
+					. min_size(egui::vec2(360.0, height)),
+				)
+				. clicked()
+			) {
+				self.session.send(Action::Discard { pick: DiscardPick::FromHand });
+			}
+		});
+	}
+
+	fn prime_window(&mut self, ctx: &Context, view: &PlayerView, screen_w: f32) {
+		let dice = match &view.phase {
+			ViewPhase::TokenRoll { dice, .. } => *dice,
+			_ => return,
+		};
+		let font = (screen_w / 70.0).clamp(11.0, 16.0);
+		egui::Window::new("Prime Sabacc")
+		. collapsible(false)
+		. resizable(false)
+		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+		. show(ctx, |ui| {
+			ui
+			. label(
+				RichText::new(
+					"Choose the pair that becomes the best Sabacc until the next reveal (below Pure Sabacc):",
+				)
+				. size((font * 0.9).max(10.0))
+				. color(c32(CREAM)),
+			);
+			ui.add_space(6.0);
+			ui.horizontal(|ui| {
+				for (index, value) in dice.iter().enumerate() {
+					if (
+						ui
+						. add(
+							egui::Button::new(
+								RichText::new(format!("Make {value}/{value} Prime")).size(font).strong(),
+							)
+							. min_size(egui::vec2(170.0, (font * 2.4).max(30.0))),
+						)
+						. clicked()
+					) {
+						self.session.send(Action::ChooseDie { die: index as u8 });
+					}
+				}
+			});
+		});
+	}
+
+	fn reveal_window(&mut self, ctx: &Context, view: &PlayerView, seats: &[SeatDisplay], screen_w: f32) {
+		let _ = seats;
+		let offer = match (&view.phase, view.dice_offer) {
+			(ViewPhase::Reveal, Some(offer)) => offer,
+			_ => return,
+		};
+		if offer.player != view.you {
+			return;
+		}
+		let font = (screen_w / 70.0).clamp(11.0, 16.0);
+		let own = view.your_hand.map(|hand| hand[offer.family.index()]);
+		egui::Window::new("Imposter roll")
+		. collapsible(false)
+		. resizable(false)
+		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+		. show(ctx, |ui| {
+			let card_label = own.map(|card| card_name(&card)).unwrap_or_else(|| "Imposter".to_string());
+			ui
+			. label(
+				RichText::new(format!("Your {card_label} takes one of the rolled values. Pick one:"))
+				. size((font * 0.9).max(10.0))
+				. color(c32(CREAM)),
+			);
+			ui.add_space(6.0);
+			ui.horizontal(|ui| {
+				for (index, value) in offer.dice.iter().enumerate() {
+					if (
+						ui
+						. add(
+							egui::Button::new(RichText::new(format!("Take {value}")).size(font).strong())
+							. min_size(egui::vec2(120.0, (font * 2.4).max(30.0))),
+						)
+						. clicked()
+					) {
+						self.session.send(Action::ChooseDie { die: index as u8 });
+					}
+				}
+			});
+		});
+	}
+
+	fn summary_window(&mut self, ctx: &Context, view: &PlayerView, seats: &[SeatDisplay], screen_w: f32) {
+		let font = (screen_w / 78.0).clamp(11.0, 15.0);
+		let small = (font * 0.85).max(10.0);
+		let Some(summary) = view.last_round.as_ref() else {
+			return;
+		};
+		let game_over = view.phase == ViewPhase::GameOver;
+		let title = if game_over {
+			"Game over".to_string()
+		} else {
+			format!("Round {} complete", summary.round)
+		};
+		egui::Window::new(title)
+		. collapsible(false)
+		. resizable(false)
+		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+		. show(ctx, |ui| {
+			ui.set_min_width(420.0);
+			summary_table(ui, summary, seats, view.you, font, small);
+			ui.add_space(8.0);
+			let effects = summary_effects_text(summary);
+			if !effects.is_empty() {
+				ui.label(RichText::new(effects).size(small).color(c32(TEXT_DIM)));
+			}
+			ui.add_space(6.0);
+			if game_over {
+				if let Some(outcome) = view.outcome.as_ref() {
+					let names: Vec<String> = outcome.winners.iter().map(|id| seat_label_full(
+						view,
+						seats,
+						*id,
+					)).collect();
+					let verb = if outcome.winners.len() == 1 { "wins" } else { "win" };
+					let text = format!(
+						"{} {} the game and the {} credit pot!",
+						names.join(" and "),
+						verb,
+						outcome.credits_pot,
+					);
+					ui.label(RichText::new(text).size(font).strong().color(c32(GOLD)));
+				}
+				if (
+					ui
+					. add(
+						egui::Button::new(RichText::new("Back to main menu").size(font))
+						. min_size(egui::vec2(240.0, (font * 2.4).max(30.0))),
+					)
+					. clicked()
+				) {
+					self.leave_requested = true;
+				}
+			} else if view.can_continue() {
+				if (
+					ui
+					. add(
+						egui::Button::new(RichText::new("Next round").size(font).strong())
+						. min_size(egui::vec2(240.0, (font * 2.4).max(30.0))),
+					)
+					. clicked()
+				) {
+					self.session.send(Action::Continue);
+				}
+			} else {
+				let host = (
+					seats.first().map(|info| info.name.clone()).unwrap_or_else(|| "the host".to_string())
+				);
+				ui
+				. label(
+					RichText::new(format!("Waiting for {host} to start the next round..."))
+					. size(small)
+					. color(c32(TEXT_DIM)),
+				);
+			}
+		});
+	}
+
+	fn token_panel_window(
+		&mut self,
+		ctx: &Context,
+		layout: &Layout,
+		view: &PlayerView,
+		seats: &[SeatDisplay],
+	) {
+		if !self.token_panel {
+			return;
+		}
+		let font = layout.font(14.0).max(10.5);
+		let small = layout.font(11.5).max(9.5);
+		let mut close = false;
+		let mut chosen: Option<Action> = None;
+		egui::Window::new("Shift Tokens")
+		. collapsible(false)
+		. resizable(false)
+		. anchor(Align2::LEFT_BOTTOM, [12.0, -12.0])
+		. show(ctx, |ui| {
+			ui.set_max_width(360.0);
+			if view.your_tokens.is_empty() {
+				ui
+				. label(
+					RichText::new("You have no shift tokens left this game.").size(font).color(c32(TEXT_DIM)),
+				);
+			}
+			egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+				for token in &view.your_tokens {
+					ui.add_space(4.0);
+					ui.label(RichText::new(format!(
+						"{}  ({})",
+						token.name(),
+						token.kind().name(),
+					)).size(font).strong().color(c32(GOLD)));
+					ui.label(RichText::new(token.description()).size(small).color(c32(CREAM)));
+					let actions: Vec<Action> = (
+						view
+						. legal
+						. iter()
+						. filter(|action| matches!(
+							action,
+							Action::PlayToken { token: played, .. } if played == token,
+						))
+						. cloned()
+						. collect()
+					);
+					if actions.is_empty() {
+						let reason = if !self.session.is_connected() {
+							"unavailable while offline"
+						} else if view.phase == ViewPhase::Turn && view.active == Some(view.you) {
+							if view.turn_token_played {
+								"already played a token this turn"
+							} else if token.requires_target() {
+								"no legal target right now"
+							} else {
+								"not available right now"
+							}
+						} else {
+							"only on your turn"
+						};
+						ui.label(RichText::new(format!("({reason})")).size(small).color(c32(TEXT_DIM)));
+					} else {
+						ui.horizontal_wrapped(|ui| {
+							for action in actions {
+								if let Action::PlayToken { target, .. } = &action {
+									let label = match target {
+										None => "Play".to_string(),
+										Some(target) if *target == view.you => "Play on yourself".to_string(),
+										Some(target) => format!("Play on {}", seat_label_full(
+											view,
+											seats,
+											*target,
+										)),
+									};
+									if ui.add(button_text(&label, font)).clicked() {
+										chosen = Some(action.clone());
+									}
+								}
+							}
+						});
+					}
+				}
+			});
+			ui.add_space(6.0);
+			if ui.add(button_text("Close", font)).clicked() {
+				close = true;
+			}
+		});
+		if let Some(action) = chosen {
+			self.session.send(action);
+			self.token_panel = false;
+		} else if close {
+			self.token_panel = false;
+		}
+	}
+
+	fn rules_window(&mut self, ctx: &Context, layout: &Layout) {
+		if !self.show_rules {
+			return;
+		}
+		let font = layout.font(13.0).max(10.5);
+		let small = layout.font(11.5).max(9.5);
+		let mut close = false;
+		egui::Window::new("Kessel Sabacc rules")
+		. collapsible(false)
+		. resizable(false)
+		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+		. show(ctx, |ui| {
+			ui.set_max_width(520.0);
+			egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+				for line in RULES_LINES {
+					ui.label(RichText::new(*line).size(small).color(c32(CREAM)));
+					ui.add_space(3.0);
+				}
+			});
+			ui.add_space(6.0);
+			if ui.add(button_text("Close", font)).clicked() {
+				close = true;
+			}
+		});
+		if close {
+			self.show_rules = false;
+		}
+	}
+}
+
+const RULES_LINES: &[&str] = &[
+	"Goal: finish the round with the strongest two-card hand (one Sand, one Blood). The last player with chips wins the game and the credit pot.",
+	"Pairs (Sabacc) beat non-pairs. Among pairs, lower is better: Pure Sabacc (two Sylops, 0/0) is best, then 1/1, 2/2 ... 6/6.",
+	"Non-pairs are ranked by the difference between their two cards; equal difference goes to the lower cards (1/3 beats 2/4). Equal hands tie and both winners get their investments back.",
+	"Each round every player takes 3 turns. On a turn: optionally play one shift token, then Draw or Stand.",
+	"Draw (1 chip, paid into your hand pot): take the top card of either face-down deck or either face-up discard pile, then discard either that card or the matching-family card in your hand. You always hold one Sand and one Blood.",
+	"Stand: do nothing. You are 'in Stand' until you next draw this round.",
+	"Reveal: hands flip. Each Imposter rolls two dice and its owner picks one value. Winners recover their hand pot; losers lose theirs and pay a tax (1 for a losing pair, the difference for a non-pair).",
+	"Any player with 0 chips after the reveal is out. The last player with chips wins.",
+	"Markdown: Sylops count as 0 - Sylop + number is not a pair (tax = number); Pure stays 0/0 and best. Cook the Books: pair order inverts (6/6 best, Pure worst). Major Fraud: Imposters count as 6, no dice. Prime Sabacc: your chosen pair becomes best, below Pure.",
+	"Immunity blocks opponents' Stock/Tax/Trick tokens (tariffs, audits, Embargo, Embezzlement, Exhaustion, Direct Transaction) but not Fix tokens. Embargo forces the next player to Stand once.",
+];
+
+// ---- layout helpers ---------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct BaseRect {
+	center: [f32; 2],
+	half: [f32; 2],
+}
+
+struct OppSlot {
+	player: PlayerId,
+	center: [f32; 2],
+	half: [f32; 2],
+}
+
+struct PileSlot {
+	center: [f32; 2],
+	half: [f32; 2],
+}
+
+struct Layout {
+	s: f32,
+	ox: f32,
+	oy: f32,
+	w: f32,
+	h: f32,
+	opponents: Vec<OppSlot>,
+	piles: [PileSlot; 4],
+	my_hand_centers: [[f32; 2]; 2],
+}
+
+impl Layout {
+	fn new(view: &PlayerView, screen: [f32; 2]) -> Layout {
+		let s = (screen[0] / BASE_W).min(screen[1] / BASE_H);
+		let ox = (screen[0] - BASE_W * s) * 0.5;
+		let oy = (screen[1] - BASE_H * s) * 0.5;
+		let seat_count = view.players.len();
+		let opponents_order: Vec<PlayerId> = (
+			(1..seat_count)
+			. map(|offset| (usize::from(view.you) + offset) as PlayerId % seat_count as PlayerId)
+			. collect()
+		);
+		let count = opponents_order.len();
+		let mut opponents = Vec::with_capacity(count);
+		for (index, player) in opponents_order.into_iter().enumerate() {
+			let x = if count == 1 {
+				500.0
+			} else {
+				230.0 + index as f32 * (540.0 / (count as f32 - 1.0))
+			};
+			opponents.push(OppSlot { player, center: [x, 122.0], half: [114.0, 72.0] });
+		}
+		let pile_center = |x: f32| PileSlot { center: [x, 312.0], half: [35.0, 49.0] };
+		let piles = [pile_center(316.0), pile_center(424.0), pile_center(576.0), pile_center(684.0)];
+		Layout {
+			s,
+			ox,
+			oy,
+			w: screen[0],
+			h: screen[1],
+			opponents,
+			piles,
+			my_hand_centers: [[436.0, 520.0], [564.0, 520.0]],
+		}
+	}
+
+	fn map(&self, base: [f32; 2]) -> [f32; 2] {
+		[self.ox + base[0] * self.s, self.oy + base[1] * self.s]
+	}
+
+	fn sc(&self, value: f32) -> f32 {
+		value * self.s
+	}
+
+	fn font(&self, base_px: f32) -> f32 {
+		(base_px * self.s * 1.18).max(9.5)
+	}
+
+	fn hit(&self, rect: BaseRect, pos: [f32; 2]) -> bool {
+		let center = self.map(rect.center);
+		(pos[0] - center[0]).abs() <= rect.half[0] * self.s
+		&& (pos[1] - center[1]).abs() <= rect.half[1] * self.s
+	}
+}
+
+fn empty_pile(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	center: [f32; 2],
+	size: [f32; 2],
+	highlight: Option<Color>,
+	layout: &Layout,
+) {
+	let color = if let Some(glow) = highlight { glow } else { PANEL };
+	shapes.push(Shape::rect(center, size, size[0] * 0.1, color.with_alpha(0.7)));
+	shapes.push(Shape::rect(center, [size[0] * 0.88, size[1] * 0.90], size[0] * 0.08, FELT.with_alpha(0.45)));
+	texts.push(SceneText::new(center, "EMPTY", layout.font(10.0), TEXT_DIM, Align2::CENTER_CENTER));
+}
+
+fn button_text(label: &str, font: f32) -> egui::Button<'static> {
+	egui::Button::new(RichText::new(label.to_string()).size(font))
+}
+
+fn seat_label(view: &PlayerView, id: PlayerId) -> String {
+	if id == view.you {
+		"You".to_string()
+	} else {
+		format!("Seat {}", id + 1)
+	}
+}
+
+fn seat_label_full(view: &PlayerView, seats: &[SeatDisplay], id: PlayerId) -> String {
+	if id == view.you {
+		"You".to_string()
+	} else {
+		seats.get(usize::from(id)).map(|info| info.name.clone()).unwrap_or_else(|| format!("Seat {}", id + 1))
+	}
+}
+
+fn hand_text(evaluation: &HandEvaluation) -> String {
+	let a = evaluation.effective[0];
+	let b = evaluation.effective[1];
+	match evaluation.kind {
+		HandKind::PureSabacc => "Pure Sabacc (0/0)".to_string(),
+		HandKind::Sabacc { value } => format!("Sabacc {value}/{value}"),
+		HandKind::NonSabacc { difference, .. } => format!("No pair: {a} and {b} (diff {difference})"),
+	}
+}
+
+fn summary_table(
+	ui: &mut egui::Ui,
+	summary: &RoundSummary,
+	seats: &[SeatDisplay],
+	you: PlayerId,
+	font: f32,
+	small: f32,
+) {
+	egui::Grid::new("summary_grid").num_columns(4).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
+		ui.label(RichText::new("Player").size(small).color(c32(TEXT_DIM)));
+		ui.label(RichText::new("Hand").size(small).color(c32(TEXT_DIM)));
+		ui.label(RichText::new("Chips").size(small).color(c32(TEXT_DIM)));
+		ui.label(RichText::new("Result").size(small).color(c32(TEXT_DIM)));
+		ui.end_row();
+		for entry in &summary.players {
+			let name = if entry.player == you {
+				"YOU".to_string()
+			} else {
+				seats
+				. get(usize::from(entry.player))
+				. map(|info| info.name.clone())
+				. unwrap_or_else(|| format!("Seat {}", entry.player + 1))
+			};
+			let name_color = if entry.winner { GOLD } else { CREAM };
+			ui.label(RichText::new(name).size(font).strong().color(c32(name_color)));
+			ui.label(RichText::new(hand_text(&entry.evaluation)).size(small).color(c32(CREAM)));
+			ui.label(RichText::new(format!("{}", entry.chips_after)).size(font).color(c32(CREAM)));
+			let result = if entry.winner {
+				format!("WINNER, +{} pot back", entry.refund)
+			} else {
+				format!("loses pot, -{} tax", entry.tax)
+			};
+			let result_color = if entry.winner { GOOD } else { DANGER };
+			ui.label(RichText::new(result).size(small).color(c32(result_color)));
+			ui.end_row();
+		}
+	});
+	ui.add_space(4.0);
+	let eliminated: Vec<String> = (
+		summary
+		. eliminated_this_round
+		. iter()
+		. map(|id| {
+			if *id == you {
+				"You".to_string()
+			} else {
+				seats
+				. get(usize::from(*id))
+				. map(|info| info.name.clone())
+				. unwrap_or_else(|| format!("Seat {}", id + 1))
+			}
+		})
+		. collect()
+	);
+	if !eliminated.is_empty() {
+		ui.label(RichText::new(format!(
+			"Out of chips: {}",
+			eliminated.join(", "),
+		)).size(small).color(c32(DANGER)));
+	}
+}
+
+fn summary_effects_text(summary: &RoundSummary) -> String {
+	let mut parts: Vec<String> = Vec::new();
+	if summary.effects.markdown {
+		parts.push("Markdown".to_string());
+	}
+	if summary.effects.cook_books {
+		parts.push("Cook the Books".to_string());
+	}
+	if summary.effects.major_fraud {
+		parts.push("Major Fraud".to_string());
+	}
+	if let Some(value) = summary.effects.prime_sabacc {
+		parts.push(format!("Prime {value}/{value}"));
+	}
+	if parts.is_empty() {
+		String::new()
+	} else {
+		format!("Effects at reveal: {}", parts.join(", "))
+	}
+}

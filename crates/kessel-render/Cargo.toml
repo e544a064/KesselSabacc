@@ -1,0 +1,12 @@
+[package]
+name = "kessel-render"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unused_parens = "allow"
+
+[dependencies]
+bytemuck.workspace = true
+wgpu.workspace = true

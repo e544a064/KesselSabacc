@@ -1,0 +1,14 @@
+[package]
+name = "kessel-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unused_parens = "allow"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

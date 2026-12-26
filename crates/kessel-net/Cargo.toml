@@ -1,0 +1,18 @@
+[package]
+name = "kessel-net"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unused_parens = "allow"
+
+[dependencies]
+kessel-bot = { path = "../kessel-bot" }
+kessel-core = { path = "../kessel-core" }
+kessel-proto = { path = "../kessel-proto" }
+anyhow.workspace = true
+iroh.workspace = true
+postcard.workspace = true
+serde.workspace = true
+tokio.workspace = true

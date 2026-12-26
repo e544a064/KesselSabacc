@@ -1,0 +1,12 @@
+[package]
+name = "kessel-proto"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unused_parens = "allow"
+
+[dependencies]
+kessel-core = { path = "../kessel-core" }
+serde.workspace = true
