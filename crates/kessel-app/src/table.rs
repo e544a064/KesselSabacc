@@ -31,7 +31,7 @@ const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
 const PILE_HOVER_SECONDS: f32 = 0.2;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
-const PILE_KINDS: [PileKind; 4] = [PileKind::Draw, PileKind::Discard, PileKind::Draw, PileKind::Discard];
+const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
 
 #[derive(Default)]
 pub struct SceneOut {
@@ -389,7 +389,7 @@ impl TableScreen {
 		}
 
 		// Center piles.
-		let names = ["SAND DECK", "SAND DISCARD", "BLOOD DECK", "BLOOD DISCARD"];
+		let names = ["SAND DISCARD", "SAND DECK", "BLOOD DECK", "BLOOD DISCARD"];
 		for (index, slot) in layout.piles.iter().enumerate() {
 			let family = PILE_FAMILIES[index];
 			let kind = PILE_KINDS[index];
@@ -1561,12 +1561,14 @@ fn eased_hover(progress: f32) -> f32 {
 }
 
 fn pile_hover_label(index: usize, free_draw: bool) -> String {
-	let family = if index < 2 { "Sand" } else { "Blood" };
+	let family = match PILE_FAMILIES[index] {
+		Family::Sand => "Sand",
+		Family::Blood => "Blood",
+	};
 	let cost = if free_draw { "Free Draw" } else { "1 chip" };
-	if index % 2 == 0 {
-		format!("Click to draw from the {family} deck ({cost})")
-	} else {
-		format!("Click to take the top {family} discard ({cost})")
+	match PILE_KINDS[index] {
+		PileKind::Draw => format!("Click to draw from the {family} deck ({cost})"),
+		PileKind::Discard => format!("Click to take the top {family} discard ({cost})"),
 	}
 }
 
