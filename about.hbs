@@ -1,0 +1,36 @@
+# Third-Party Notices
+
+Kessel Sabacc is licensed under the GNU General Public License v3.0 only
+(`GPL-3.0-only`). Its third-party dependencies remain under their own
+licenses, listed below.
+
+Generated from `Cargo.lock` with `cargo-about`. Regenerate with:
+
+```sh
+cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
+```
+
+## License overview
+
+{{#each overview}}
+- **{{{name}}}** (`{{{id}}}`): {{count}} license notice(s)
+{{/each}}
+
+## Dependency license summary
+
+{{#each crates}}
+- `{{{package.name}}} {{{package.version}}}` - {{{license}}}
+{{/each}}
+
+## License texts
+
+{{#each licenses}}
+### {{{name}}} (`{{{id}}}`)
+
+Used by: {{#each used_by}}`{{{crate.name}}} {{{crate.version}}}`{{#unless @last}}, {{/unless}}{{/each}}
+
+````text
+{{{text}}}
+````
+
+{{/each}}

@@ -151,3 +151,18 @@ Android is not built in this preview, but the design keeps it in mind:
   multi-line condition parentheses and attribute rules; it has 11 fixture tests and
   currently reports **0 errors, 0 warnings**. Clippy still reports style-level
   suggestions (collapsible `if`s, `too_many_arguments` on draw helpers, etc.).
+
+## License
+
+Copyright (C) 2026 Kessel Sabacc contributors.
+
+This project is licensed under the GNU General Public License v3.0 only
+(`GPL-3.0-only`). See [`LICENSE`](LICENSE) for the full license text.
+
+Third-party dependencies remain under their own licenses; see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Regenerate that file after
+dependency changes with:
+
+```sh
+cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
+```
