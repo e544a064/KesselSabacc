@@ -762,6 +762,110 @@ fn token_play_events_record_target_affected_and_prime_value() {
 }
 
 #[test]
+fn action_events_record_public_action_details() {
+	let mut state = start(2, 6);
+	let view = state.view_for(0).expect("seat 0 view");
+	let event = view.last_action.expect("action event");
+	assert_eq!(event.seq, 2);
+	assert_eq!(event.actor, 1);
+	assert_eq!(event.kind, ActionEventKind::PickTokens);
+	let before = event;
+	assert_eq!(
+		state.apply(0, Action::PlayToken { token: ShiftToken::TargetTariff, target: None }),
+		Err(RuleError::InvalidTarget),
+	);
+	assert_eq!(state.view_for(0).expect("view").last_action, Some(before));
+	state
+	. apply(0, Action::PlayToken { token: ShiftToken::TargetTariff, target: Some(1) })
+	. expect("target tariff");
+	let event = state.view_for(1).expect("seat 1 view").last_action.expect("event");
+	assert_eq!(event.seq, 3);
+	assert_eq!(event.actor, 0);
+	assert_eq!(
+		event.kind,
+		ActionEventKind::PlayToken { token: ShiftToken::TargetTariff, target: Some(1) },
+	);
+	state.apply(0, Action::Stand).expect("stand");
+	let event = state.last_action.expect("stand event");
+	assert_eq!(event.kind, ActionEventKind::Stand);
+	assert_eq!(state.active, Some(1));
+	let old_blood = state.players[1].hand.expect("hand")[Family::Blood.index()];
+	state
+	. apply(1, Action::Draw { source: PileSource { family: Family::Blood, kind: PileKind::Draw } })
+	. expect("draw");
+	let event = state.last_action.expect("draw event");
+	assert_eq!(event.actor, 1);
+	assert_eq!(event.kind, ActionEventKind::Draw { family: Family::Blood });
+	state.apply(1, Action::Discard { pick: DiscardPick::FromHand }).expect("discard");
+	let event = state.last_action.expect("discard event");
+	assert_eq!(event.kind, ActionEventKind::Discard { card: old_blood });
+	assert_eq!(state.active, Some(0));
+	assert_eq!(state.phase, Phase::Turn);
+}
+
+#[test]
+fn action_events_cover_die_choices_and_continue() {
+	let mut state = custom(2, 6, &[
+		[ShiftToken::PrimeSabacc, ShiftToken::FreeDraw, ShiftToken::Refund],
+		[ShiftToken::ExtraRefund, ShiftToken::GeneralTariff, ShiftToken::Embargo],
+	]);
+	set_hand(&mut state, 0, sand(1), blood(2));
+	set_hand(&mut state, 1, sand(2), blood(4));
+	state.apply(0, Action::PlayToken { token: ShiftToken::PrimeSabacc, target: None }).expect("prime");
+	let event = state.last_action.expect("play event");
+	assert_eq!(
+		event.kind,
+		ActionEventKind::PlayToken { token: ShiftToken::PrimeSabacc, target: None },
+	);
+	let dice = match state.phase {
+		Phase::TokenRoll { dice, .. } => dice,
+		_ => panic!("expected token roll"),
+	};
+	state.apply(0, Action::ChooseDie { die: 1 }).expect("choose die");
+	let event = state.last_action.expect("die event");
+	assert_eq!(
+		event.kind,
+		ActionEventKind::ChooseDie { value: dice[1], prime: true, family: None },
+	);
+	for _ in 0..3 {
+		stand(&mut state, 0);
+		stand(&mut state, 1);
+	}
+	assert_eq!(state.phase, Phase::RoundEnd);
+	state.apply(0, Action::Continue).expect("continue");
+	let event = state.last_action.expect("continue event");
+	assert_eq!(event.actor, 0);
+	assert_eq!(event.kind, ActionEventKind::Continue);
+	assert_eq!(state.round, 2);
+}
+
+#[test]
+fn action_event_records_imposter_die_family() {
+	let mut state = start(2, 6);
+	set_hand(&mut state, 0, Card::imposter(Family::Sand), blood(2));
+	set_hand(&mut state, 1, sand(2), blood(4));
+	for _ in 0..3 {
+		stand(&mut state, 0);
+		stand(&mut state, 1);
+	}
+	let offer = match state.phase {
+		Phase::Reveal { offer, .. } => offer,
+		_ => panic!("expected reveal"),
+	};
+	assert_eq!(offer.player, 0);
+	state.apply(0, Action::ChooseDie { die: 0 }).expect("choose die");
+	let event = state.last_action.expect("event");
+	assert_eq!(
+		event.kind,
+		ActionEventKind::ChooseDie {
+			value: offer.dice[0],
+			prime: false,
+			family: Some(offer.family),
+		},
+	);
+}
+
+#[test]
 fn major_fraud_sets_imposters_to_six_without_dice() {
 	let mut state = custom(2, 6, &[
 		[ShiftToken::MajorFraud, ShiftToken::FreeDraw, ShiftToken::Refund],

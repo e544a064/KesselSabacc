@@ -25,6 +25,7 @@ use kessel_render::Shape;
 
 use crate::art::*;
 use crate::outline;
+use crate::session::BannerLine;
 use crate::session::SeatDisplay;
 use crate::session::TableKind;
 use crate::session::TableSession;
@@ -36,6 +37,8 @@ const CHIP_FLIGHT_SECONDS: f32 = 0.2;
 const TOKEN_REVEAL_SECONDS: f32 = 0.2;
 const TOKEN_HOLD_SECONDS: f32 = 0.22;
 const TOKEN_IMPACT_SECONDS: f32 = 0.38;
+const BANNER_FADE_SECONDS: f32 = 0.18;
+const BANNER_BASE_Y: f32 = 236.0;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
 const HAND_CARD_BASE_SIZE: [f32; 2] = [112.0, 156.0];
@@ -337,6 +340,8 @@ pub struct TableScreen {
 	token_fx: Option<TokenFx>,
 	token_impacts: [Option<Instant>; 4],
 	global_impact: Option<Instant>,
+	seen_banner_seq: u64,
+	banner_anim: Option<Instant>,
 }
 
 impl TableScreen {
@@ -363,6 +368,8 @@ impl TableScreen {
 			token_fx: None,
 			token_impacts: [None; 4],
 			global_impact: None,
+			seen_banner_seq: 0,
+			banner_anim: None,
 		}
 	}
 
@@ -380,6 +387,13 @@ impl TableScreen {
 
 	pub fn render(&mut self, ctx: &Context, out: &mut SceneOut, viewport: [f32; 2]) {
 		let now = Instant::now();
+		let banner_seq = self.session.banner.as_ref().map(|banner| banner.seq);
+		if let Some(seq) = banner_seq {
+			if seq != self.seen_banner_seq {
+				self.seen_banner_seq = seq;
+				self.banner_anim = Some(now);
+			}
+		}
 		let view = self.session.view.clone();
 		let seats = self.session.seats.clone();
 		let paid = self.advance_chip_flights(now, &view);
@@ -548,6 +562,7 @@ impl TableScreen {
 		// 4. HUD and overlays.
 		self.top_bar(ctx, &layout, &view);
 		self.effects_strip(ctx, &layout, &view);
+		self.action_banner(ctx, &layout, &view, &seats, now);
 		self.action_area(ctx, &layout, &view, &seats);
 		self.status_banner(ctx, &layout);
 		self.host_takeover_buttons(ctx, &layout, &seats);
@@ -1614,6 +1629,58 @@ impl TableScreen {
 						);
 					});
 				}
+			});
+		});
+	}
+
+	fn action_banner(
+		&self,
+		ctx: &Context,
+		layout: &Layout,
+		view: &PlayerView,
+		seats: &[SeatDisplay],
+		now: Instant,
+	) {
+		let Some(banner) = &self.session.banner else {
+			return;
+		};
+		let text = banner_text(&banner.line, view, seats);
+		let progress = (
+			self
+			. banner_anim
+			. map(|started| (
+				now
+				. duration_since(started)
+				. as_secs_f32() / BANNER_FADE_SECONDS
+			).clamp(0.0, 1.0))
+			. unwrap_or(1.0)
+		);
+		let eased = outline::smoothstep(progress);
+		let center = layout.map([500.0, BANNER_BASE_Y]);
+		let slide = (1.0 - eased) * layout.sc(5.0);
+		let offset = [
+			center[0] - layout.w * 0.5,
+			center[1] + slide - layout.h * 0.5,
+		];
+		let font = layout.font(14.0).max(10.5);
+		let fill = Color32::from_rgba_unmultiplied(20, 23, 34, (228.0 * eased) as u8);
+		let stroke = c32(GOLD_SOFT.with_alpha(0.9 * eased));
+		let text_color = c32(CREAM.with_alpha(0.35 + 0.65 * eased));
+		egui::Area::new(egui::Id::unique("table_action_banner"))
+		. order(egui::Order::Middle)
+		. anchor(Align2::CENTER_CENTER, offset)
+		. interactable(false)
+		. show(ctx, |ui| {
+			egui::Frame::new()
+			. fill(fill)
+			. stroke(egui::Stroke::new(1.0, stroke))
+			. corner_radius(egui::CornerRadius::same(12))
+			. inner_margin(egui::Margin::symmetric(14, 6))
+			. show(ui, |ui| {
+				ui.add(
+					egui::Label::new(RichText::new(text).size(font).strong().color(text_color))
+					. wrap_mode(egui::TextWrapMode::Extend),
+				);
 			});
 		});
 	}
@@ -2880,6 +2947,65 @@ fn seat_label_full(view: &PlayerView, seats: &[SeatDisplay], id: PlayerId) -> St
 	}
 }
 
+fn banner_text(line: &BannerLine, view: &PlayerView, seats: &[SeatDisplay]) -> String {
+	match line {
+		BannerLine::Turn { actor } => {
+			if *actor == view.you {
+				"Your turn".to_string()
+			} else {
+				format!("{}'s turn", seat_label_full(view, seats, *actor))
+			}
+		}
+		BannerLine::Stand { actor } => {
+			if *actor == view.you {
+				"You are standing".to_string()
+			} else {
+				format!("{} is standing", seat_label_full(view, seats, *actor))
+			}
+		}
+		BannerLine::Draw { actor, family } => {
+			if *actor == view.you {
+				format!("You are drawing {}", family.name())
+			} else {
+				format!("{} is drawing {}", seat_label_full(view, seats, *actor), family.name())
+			}
+		}
+		BannerLine::PlayToken { actor, token, target } => {
+			let base = if *actor == view.you {
+				format!("You use {}", token.name())
+			} else {
+				format!("{} uses {}", seat_label_full(view, seats, *actor), token.name())
+			};
+			match target {
+				Some(target) => format!("{base} against {}", seat_label_full(view, seats, *target)),
+				None => base,
+			}
+		}
+		BannerLine::ChooseDie { actor, value, prime, family } => {
+			let verb = if *actor == view.you {
+				format!("You pick {value}")
+			} else {
+				format!("{} picks {value}", seat_label_full(view, seats, *actor))
+			};
+			if *prime {
+				format!("{verb} for Prime Sabacc")
+			} else {
+				let family = family.map(|family| family.name()).unwrap_or("hidden");
+				format!("{verb} for the {family} Imposter")
+			}
+		}
+		BannerLine::Discard { actor, card } => {
+			let card = format!("{} {}", card.label(), card.family.name());
+			if *actor == view.you {
+				format!("You discard {card}")
+			} else {
+				format!("{} discards {card}", seat_label_full(view, seats, *actor))
+			}
+		}
+		BannerLine::NextRound { .. } => "Next round".to_string(),
+	}
+}
+
 fn hand_text(evaluation: &HandEvaluation) -> String {
 	let a = evaluation.effective[0];
 	let b = evaluation.effective[1];
@@ -2970,5 +3096,69 @@ fn summary_effects_text(summary: &RoundSummary) -> String {
 		String::new()
 	} else {
 		format!("Effects at reveal: {}", parts.join(", "))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use kessel_core::GameConfig;
+	use kessel_core::GameState;
+
+	use super::*;
+
+	fn banner_fixture() -> (PlayerView, Vec<SeatDisplay>) {
+		let game = GameState::new(GameConfig::default(), 1).expect("game");
+		let view = game.view_for(0).expect("view");
+		let seats = vec![
+			SeatDisplay { name: "You".to_string(), is_bot: false, connected: true },
+			SeatDisplay { name: "Bot 2".to_string(), is_bot: true, connected: true },
+		];
+		(view, seats)
+	}
+
+	#[test]
+	fn banner_text_uses_second_person_for_you_and_names_for_others() {
+		let (view, seats) = banner_fixture();
+		let cases = [
+			(BannerLine::Turn { actor: 0 }, "Your turn"),
+			(BannerLine::Turn { actor: 1 }, "Bot 2's turn"),
+			(BannerLine::Stand { actor: 0 }, "You are standing"),
+			(BannerLine::Stand { actor: 1 }, "Bot 2 is standing"),
+			(BannerLine::Draw { actor: 0, family: Family::Blood }, "You are drawing Blood"),
+			(BannerLine::Draw { actor: 1, family: Family::Sand }, "Bot 2 is drawing Sand"),
+			(
+				BannerLine::PlayToken {
+					actor: 1,
+					token: ShiftToken::TargetAudit,
+					target: Some(0),
+				},
+				"Bot 2 uses Target Audit against You",
+			),
+			(
+				BannerLine::PlayToken { actor: 0, token: ShiftToken::FreeDraw, target: None },
+				"You use Free Draw",
+			),
+			(
+				BannerLine::ChooseDie { actor: 0, value: 5, prime: true, family: None },
+				"You pick 5 for Prime Sabacc",
+			),
+			(
+				BannerLine::ChooseDie {
+					actor: 1,
+					value: 4,
+					prime: false,
+					family: Some(Family::Blood),
+				},
+				"Bot 2 picks 4 for the Blood Imposter",
+			),
+			(
+				BannerLine::Discard { actor: 1, card: Card::number(Family::Sand, 2) },
+				"Bot 2 discards 2 Sand",
+			),
+			(BannerLine::NextRound { actor: 0 }, "Next round"),
+		];
+		for (line, expected) in cases {
+			assert_eq!(banner_text(&line, &view, &seats), expected);
+		}
 	}
 }

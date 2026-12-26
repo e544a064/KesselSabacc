@@ -1,14 +1,20 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use kessel_core::Action;
+use kessel_core::ActionEvent;
+use kessel_core::ActionEventKind;
+use kessel_core::Card;
+use kessel_core::Family;
 use kessel_core::GameConfig;
 use kessel_core::GameState;
 use kessel_core::Phase;
 use kessel_core::PlayerId;
 use kessel_core::PlayerView;
+use kessel_core::ShiftToken;
 use kessel_core::ViewPhase;
 use kessel_net::ClientEvent;
 use kessel_net::ClientHandle;
@@ -17,6 +23,11 @@ use kessel_net::HostEvent;
 use kessel_net::HostHandle;
 use kessel_proto::LobbyState;
 use kessel_proto::SeatKind;
+
+/// Reading pause placed before an opponent's action view is applied.
+const PRESENTATION_PAUSE: Duration = Duration::from_millis(1000);
+/// Minimum display time for your own action banner before a following turn banner.
+const OWN_BANNER_HOLD: Duration = Duration::from_millis(800);
 
 /// Seed for a fresh game: the host clock mixed a little so two quick games differ.
 pub fn seed_from_clock() -> u64 {
@@ -49,6 +60,63 @@ pub fn seats_from_lobby(lobby: &LobbyState) -> Vec<SeatDisplay> {
 	. collect()
 }
 
+/// One banner-worthy announcement, rendered with the seat names of the table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BannerLine {
+	Turn { actor: PlayerId },
+	Stand { actor: PlayerId },
+	Draw { actor: PlayerId, family: Family },
+	PlayToken { actor: PlayerId, token: ShiftToken, target: Option<PlayerId> },
+	ChooseDie { actor: PlayerId, value: u8, prime: bool, family: Option<Family> },
+	Discard { actor: PlayerId, card: Card },
+	NextRound { actor: PlayerId },
+}
+
+impl BannerLine {
+	pub fn actor(&self) -> PlayerId {
+		match self {
+			BannerLine::Turn { actor }
+			| BannerLine::Stand { actor }
+			| BannerLine::Draw { actor, .. }
+			| BannerLine::PlayToken { actor, .. }
+			| BannerLine::ChooseDie { actor, .. }
+			| BannerLine::Discard { actor, .. }
+			| BannerLine::NextRound { actor } => *actor,
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BannerMessage {
+	pub seq: u64,
+	pub line: BannerLine,
+}
+
+enum PresentStep {
+	Banner(BannerLine),
+	Apply(PlayerView),
+	Hold(Duration),
+}
+
+fn banner_for_action(event: ActionEvent) -> Option<BannerLine> {
+	let actor = event.actor;
+	match event.kind {
+		ActionEventKind::PickTokens => None,
+		ActionEventKind::PlayToken { token, target } => Some(BannerLine::PlayToken {
+			actor,
+			token,
+			target,
+		}),
+		ActionEventKind::ChooseDie { value, prime, family } => {
+			Some(BannerLine::ChooseDie { actor, value, prime, family })
+		}
+		ActionEventKind::Draw { family } => Some(BannerLine::Draw { actor, family }),
+		ActionEventKind::Discard { card } => Some(BannerLine::Discard { actor, card }),
+		ActionEventKind::Stand => Some(BannerLine::Stand { actor }),
+		ActionEventKind::Continue => Some(BannerLine::NextRound { actor }),
+	}
+}
+
 pub enum TableKind {
 	Solo,
 	Host(HostHandle),
@@ -66,7 +134,13 @@ pub struct TableSession {
 	pub prev_phase: ViewPhase,
 	pub reveal_started: Option<Instant>,
 	pub notice: Option<(String, Instant)>,
+	pub banner: Option<BannerMessage>,
 	pub bot_delay: Duration,
+	presentation: VecDeque<PresentStep>,
+	presentation_wait: Option<Instant>,
+	queued_action_seq: Option<u32>,
+	queued_active: Option<PlayerId>,
+	banner_seq: u64,
 	solo_game: Option<GameState>,
 	solo_pending: Option<(PlayerId, Instant)>,
 }
@@ -100,6 +174,8 @@ impl TableSession {
 			. collect()
 		);
 		let now = Instant::now();
+		let queued_action_seq = view.last_action.map(|event| event.seq);
+		let queued_active = view.active;
 		Some(TableSession {
 			kind: TableKind::Solo,
 			view,
@@ -109,7 +185,13 @@ impl TableSession {
 			prev_phase: ViewPhase::TokenPick,
 			reveal_started: None,
 			notice: None,
+			banner: None,
 			bot_delay: Duration::from_millis(bot_delay_ms),
+			presentation: VecDeque::new(),
+			presentation_wait: None,
+			queued_action_seq,
+			queued_active,
+			banner_seq: 0,
 			solo_game: Some(game),
 			solo_pending: None,
 		})
@@ -119,6 +201,8 @@ impl TableSession {
 		let now = Instant::now();
 		let prev_phase = view.phase.clone();
 		let reveal_started = if is_revealed(&view.phase) { Some(now) } else { None };
+		let queued_action_seq = view.last_action.map(|event| event.seq);
+		let queued_active = view.active;
 		TableSession {
 			kind: TableKind::Host(handle),
 			view,
@@ -128,7 +212,13 @@ impl TableSession {
 			prev_phase,
 			reveal_started,
 			notice: None,
+			banner: None,
 			bot_delay: Duration::from_millis(0),
+			presentation: VecDeque::new(),
+			presentation_wait: None,
+			queued_action_seq,
+			queued_active,
+			banner_seq: 0,
 			solo_game: None,
 			solo_pending: None,
 		}
@@ -138,6 +228,8 @@ impl TableSession {
 		let now = Instant::now();
 		let prev_phase = view.phase.clone();
 		let reveal_started = if is_revealed(&view.phase) { Some(now) } else { None };
+		let queued_action_seq = view.last_action.map(|event| event.seq);
+		let queued_active = view.active;
 		TableSession {
 			kind: TableKind::Client(handle),
 			view,
@@ -147,7 +239,13 @@ impl TableSession {
 			prev_phase,
 			reveal_started,
 			notice: None,
+			banner: None,
 			bot_delay: Duration::from_millis(0),
+			presentation: VecDeque::new(),
+			presentation_wait: None,
+			queued_action_seq,
+			queued_active,
+			banner_seq: 0,
 			solo_game: None,
 			solo_pending: None,
 		}
@@ -172,6 +270,7 @@ impl TableSession {
 					Ok(()) => {
 						self.solo_pending = None;
 						self.refresh_solo_view();
+						self.advance_presentation(Instant::now());
 					}
 					Err(err) => self.notify(format!("Action rejected: {err}")),
 				}
@@ -184,13 +283,42 @@ impl TableSession {
 	fn refresh_solo_view(&mut self) {
 		if let Some(game) = self.solo_game.as_ref() {
 			if let Some(view) = game.view_for(0) {
-				self.set_view(view);
+				self.queue_view(view);
 			}
 		}
 	}
 
-	pub fn set_view(&mut self, view: PlayerView) {
-		let now = Instant::now();
+	fn queue_view(&mut self, view: PlayerView) {
+		let you = view.you;
+		let mut banner = None;
+		if let Some(event) = view.last_action {
+			if Some(event.seq) != self.queued_action_seq {
+				self.queued_action_seq = Some(event.seq);
+				banner = banner_for_action(event);
+			}
+		}
+		let own_banner = banner.as_ref().map(|line| line.actor() == you).unwrap_or(false);
+		if let Some(line) = banner {
+			self.presentation.push_back(PresentStep::Banner(line));
+		}
+		let active = view.active;
+		let turns = (
+			matches!(view.phase, ViewPhase::Turn)
+			&& active != self.queued_active
+		);
+		self.queued_active = active;
+		self.presentation.push_back(PresentStep::Apply(view));
+		if turns {
+			if let Some(actor) = active {
+				if own_banner {
+					self.presentation.push_back(PresentStep::Hold(OWN_BANNER_HOLD));
+				}
+				self.presentation.push_back(PresentStep::Banner(BannerLine::Turn { actor }));
+			}
+		}
+	}
+
+	fn apply_view(&mut self, view: PlayerView, now: Instant) {
 		let revealing = is_revealed(&view.phase);
 		let was_revealing = is_revealed(&self.prev_phase);
 		if revealing && !was_revealing {
@@ -202,6 +330,33 @@ impl TableSession {
 		self.prev_phase = view.phase.clone();
 		self.view = view;
 		self.last_change = now;
+	}
+
+	fn advance_presentation(&mut self, now: Instant) {
+		if let Some(until) = self.presentation_wait {
+			if now < until {
+				return;
+			}
+			self.presentation_wait = None;
+		}
+		while let Some(step) = self.presentation.pop_front() {
+			match step {
+				PresentStep::Banner(line) => {
+					let pause = line.actor() != self.view.you;
+					self.banner_seq = self.banner_seq.wrapping_add(1);
+					self.banner = Some(BannerMessage { seq: self.banner_seq, line });
+					if pause {
+						self.presentation_wait = Some(now + PRESENTATION_PAUSE);
+						return;
+					}
+				}
+				PresentStep::Apply(view) => self.apply_view(view, now),
+				PresentStep::Hold(duration) => {
+					self.presentation_wait = Some(now + duration);
+					return;
+				}
+			}
+		}
 	}
 
 	fn notify_local(&mut self, text: String) {
@@ -227,7 +382,7 @@ impl TableSession {
 		}
 		for event in host_events {
 			match event {
-				HostEvent::View(view) => self.set_view(view),
+				HostEvent::View(view) => self.queue_view(view),
 				HostEvent::SeatUpdate { seat, name, is_bot, connected } => {
 					if let Some(slot) = self.seats.get_mut(usize::from(seat)) {
 						*slot = SeatDisplay { name, is_bot, connected };
@@ -243,7 +398,7 @@ impl TableSession {
 		}
 		for event in client_events {
 			match event {
-				ClientEvent::View(view) => self.set_view(view),
+				ClientEvent::View(view) => self.queue_view(view),
 				ClientEvent::SeatUpdate { seat, name, is_bot, connected } => {
 					if let Some(slot) = self.seats.get_mut(usize::from(seat)) {
 						*slot = SeatDisplay { name, is_bot, connected };
@@ -271,6 +426,7 @@ impl TableSession {
 		if matches!(self.kind, TableKind::Solo) {
 			self.pump_solo();
 		}
+		self.advance_presentation(Instant::now());
 	}
 
 	fn pump_solo(&mut self) {
@@ -314,4 +470,90 @@ impl TableSession {
 
 fn is_revealed(phase: &ViewPhase) -> bool {
 	matches!(phase, ViewPhase::Reveal | ViewPhase::RoundEnd | ViewPhase::GameOver)
+}
+
+#[cfg(test)]
+mod tests {
+	use kessel_core::DiscardPick;
+	use kessel_core::PileKind;
+	use kessel_core::PileSource;
+
+	use super::*;
+
+	#[test]
+	fn presentation_pauses_opponents_but_not_local_actions() {
+		let mut session = TableSession::solo(GameConfig::default(), 4321, 60_000).expect("solo");
+		let picks = [
+			[ShiftToken::FreeDraw, ShiftToken::Refund, ShiftToken::TargetTariff],
+			[ShiftToken::ExtraRefund, ShiftToken::GeneralTariff, ShiftToken::Embargo],
+		];
+		let now = Instant::now();
+		{
+			let game = session.solo_game.as_mut().expect("solo game");
+			game.apply(0, Action::PickTokens { tokens: picks[0] }).expect("pick 0");
+			game.apply(1, Action::PickTokens { tokens: picks[1] }).expect("pick 1");
+		}
+		let view = session.solo_game.as_ref().expect("game").view_for(0).expect("view");
+		session.queue_view(view);
+		session.advance_presentation(now);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Turn { actor: 0 }),
+		);
+		assert!(session.presentation_wait.is_none(), "your turn banner does not pause");
+		let game = session.solo_game.as_mut().expect("game");
+		let source = PileSource { family: Family::Blood, kind: PileKind::Draw };
+		game.apply(0, Action::Draw { source }).expect("draw");
+		let drawn = match game.phase() {
+			Phase::Discard { drawn, .. } => *drawn,
+			_ => panic!("expected discard phase"),
+		};
+		let view = game.view_for(0).expect("view");
+		session.queue_view(view);
+		session.advance_presentation(now);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Draw { actor: 0, family: Family::Blood }),
+		);
+		assert!(session.presentation_wait.is_none(), "own draw has no pause");
+		assert!(matches!(session.view.phase, ViewPhase::Discard { family: Family::Blood, .. }));
+		let game = session.solo_game.as_mut().expect("game");
+		game.apply(0, Action::Discard { pick: DiscardPick::Drawn }).expect("discard");
+		let view = game.view_for(0).expect("view");
+		session.queue_view(view);
+		session.advance_presentation(now);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Discard { actor: 0, card: drawn }),
+		);
+		assert_eq!(session.view.active, Some(1), "own view applies without pause");
+		assert_eq!(session.presentation_wait, Some(now + OWN_BANNER_HOLD));
+		let after_hold = now + OWN_BANNER_HOLD;
+		session.advance_presentation(after_hold);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Turn { actor: 1 }),
+		);
+		assert_eq!(session.presentation_wait, Some(after_hold + PRESENTATION_PAUSE));
+		let game = session.solo_game.as_mut().expect("game");
+		game.apply(1, Action::Stand).expect("stand");
+		let view = game.view_for(0).expect("view");
+		session.queue_view(view);
+		let action_shown = after_hold + PRESENTATION_PAUSE;
+		session.advance_presentation(action_shown);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Stand { actor: 1 }),
+		);
+		assert_eq!(session.view.active, Some(1), "opponent action waits for its pause");
+		assert_eq!(session.presentation_wait, Some(action_shown + PRESENTATION_PAUSE));
+		let applied = action_shown + PRESENTATION_PAUSE;
+		session.advance_presentation(applied);
+		assert_eq!(session.view.active, Some(0), "opponent view applied after pause");
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Turn { actor: 0 }),
+		);
+		assert!(session.presentation_wait.is_none(), "your turn does not pause");
+	}
 }

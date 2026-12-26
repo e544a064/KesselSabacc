@@ -6,6 +6,8 @@ pub use card::Family;
 pub use card::Hand;
 pub use error::RuleError;
 pub use game::Action;
+pub use game::ActionEvent;
+pub use game::ActionEventKind;
 pub use game::DiceOffer;
 pub use game::DiscardPick;
 pub use game::Effects;

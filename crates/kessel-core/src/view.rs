@@ -5,6 +5,7 @@ use crate::card::Card;
 use crate::card::Family;
 use crate::card::Hand;
 use crate::game::Action;
+use crate::game::ActionEvent;
 use crate::game::DiceOffer;
 use crate::game::GameConfig;
 use crate::game::GameOutcome;
@@ -120,6 +121,7 @@ pub struct PlayerView {
 	pub consecutive_stands: u8,
 	pub last_round: Option<RoundSummary>,
 	pub last_token_play: Option<TokenPlayEvent>,
+	pub last_action: Option<ActionEvent>,
 	pub outcome: Option<GameOutcome>,
 	/// Fully instantiated legal actions for `you` in this state.
 	pub legal: Vec<Action>,
@@ -231,6 +233,7 @@ impl GameState {
 			consecutive_stands: self.consecutive_stands,
 			last_round: self.last_round.clone(),
 			last_token_play: self.last_token_play.clone(),
+			last_action: self.last_action,
 			outcome: self.outcome.clone(),
 			legal: self.legal_actions(viewer),
 		})

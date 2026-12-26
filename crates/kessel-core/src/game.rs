@@ -218,6 +218,26 @@ pub struct TokenPlayEvent {
 	pub prime_value: Option<u8>,
 }
 
+/// Public record of the latest applied action, used for pacing and announcements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionEvent {
+	pub seq: u32,
+	pub actor: PlayerId,
+	pub kind: ActionEventKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionEventKind {
+	/// Deliberately carries no token identities: picks stay secret.
+	PickTokens,
+	PlayToken { token: ShiftToken, target: Option<PlayerId> },
+	ChooseDie { value: u8, prime: bool, family: Option<Family> },
+	Draw { family: Family },
+	Discard { card: Card },
+	Stand,
+	Continue,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FamilyPiles {
 	/// Face-down draw pile; the top card is the last element.
@@ -260,6 +280,8 @@ pub struct GameState {
 	pub(crate) last_round: Option<RoundSummary>,
 	pub(crate) last_token_play: Option<TokenPlayEvent>,
 	pub(crate) token_play_seq: u32,
+	pub(crate) last_action: Option<ActionEvent>,
+	pub(crate) action_seq: u32,
 	pub(crate) outcome: Option<GameOutcome>,
 	pub(crate) rng: Rng,
 }
@@ -299,6 +321,8 @@ impl GameState {
 			last_round: None,
 			last_token_play: None,
 			token_play_seq: 0,
+			last_action: None,
+			action_seq: 0,
 			outcome: None,
 			rng: Rng::from_seed(seed),
 		})
@@ -384,10 +408,57 @@ impl GameState {
 
 	/// Apply an action atomically: if it is rejected, the state is untouched.
 	pub fn apply(&mut self, actor: PlayerId, action: Action) -> Result<(), RuleError> {
+		self.ensure_seat(actor)?;
+		let kind = self.describe_action(actor, &action);
 		let mut next = self.clone();
 		next.apply_inner(actor, action)?;
+		next.action_seq = next.action_seq.wrapping_add(1);
+		next.last_action = Some(ActionEvent { seq: next.action_seq, actor, kind });
 		*self = next;
 		Ok(())
+	}
+
+	fn describe_action(&self, actor: PlayerId, action: &Action) -> ActionEventKind {
+		match action {
+			Action::PickTokens { .. } => ActionEventKind::PickTokens,
+			Action::PlayToken { token, target } => ActionEventKind::PlayToken {
+				token: *token,
+				target: *target,
+			},
+			Action::ChooseDie { die } => match &self.phase {
+				Phase::TokenRoll { dice, .. } => ActionEventKind::ChooseDie {
+					value: dice.get(usize::from(*die)).copied().unwrap_or(0),
+					prime: true,
+					family: None,
+				},
+				Phase::Reveal { offer, .. } => ActionEventKind::ChooseDie {
+					value: offer.dice.get(usize::from(*die)).copied().unwrap_or(0),
+					prime: false,
+					family: Some(offer.family),
+				},
+				_ => ActionEventKind::ChooseDie { value: 0, prime: false, family: None },
+			},
+			Action::Draw { source } => ActionEventKind::Draw { family: source.family },
+			Action::Discard { pick } => {
+				let card = match &self.phase {
+					Phase::Discard { drawn, .. } => match pick {
+						DiscardPick::Drawn => *drawn,
+						DiscardPick::FromHand => (
+							self
+							. players
+							. get(usize::from(actor))
+							. and_then(|player| player.hand)
+							. map(|hand| hand[drawn.family.index()])
+							. unwrap_or(*drawn)
+						),
+					},
+					_ => Card::number(Family::Sand, 1),
+				};
+				ActionEventKind::Discard { card }
+			}
+			Action::Stand => ActionEventKind::Stand,
+			Action::Continue => ActionEventKind::Continue,
+		}
 	}
 
 	fn apply_inner(&mut self, actor: PlayerId, action: Action) -> Result<(), RuleError> {
