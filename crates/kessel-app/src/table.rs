@@ -1592,10 +1592,12 @@ impl TableScreen {
 			return;
 		}
 		let font = layout.font(12.5).max(10.0);
+		let max_width = (layout.w - 24.0).max(160.0);
 		egui::Area::new(egui::Id::unique("table_effects"))
 		. order(egui::Order::Middle)
 		. anchor(Align2::CENTER_TOP, [0.0, 8.0 * layout.s])
 		. show(ctx, |ui| {
+			ui.set_max_width(max_width);
 			ui.horizontal_wrapped(|ui| {
 				ui.spacing_mut().item_spacing.x = 6.0;
 				for pill in &pills {
@@ -1605,7 +1607,11 @@ impl TableScreen {
 					. corner_radius(egui::CornerRadius::same(9))
 					. inner_margin(egui::Margin::symmetric(8, 3))
 					. show(ui, |ui| {
-						ui.label(RichText::new(pill).size(font).color(c32(GOLD)));
+						ui
+						. add(
+							egui::Label::new(RichText::new(pill).size(font).color(c32(GOLD)))
+							. wrap_mode(egui::TextWrapMode::Extend),
+						);
 					});
 				}
 			});
