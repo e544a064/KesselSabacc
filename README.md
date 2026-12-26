@@ -34,8 +34,26 @@ Environment variables:
 | `KESSEL_DATA_DIR` | Override the data directory (identity key + saved display name). Handy for running two instances on one PC during testing. |
 | `KESSEL_FPS_LOG` | When set, prints average FPS and frame time to stderr every 120 frames. |
 
-The default data directory comes from `directories::ProjectDirs("com", "kesselsabacc",
-"KesselSabacc")` (`%APPDATA%\kesselsabacc\KesselSabacc\data` on Windows).
+### Data directory and portable mode
+
+`identity.key` and `prefs.txt` live in one data folder, resolved in this order:
+
+1. `--data-dir <path>` or `--data-dir=<path>` on the command line (relative paths resolve
+   against the current working directory). This wins over everything else.
+2. `KESSEL_DATA_DIR` environment variable, when non-empty.
+3. **Portable mode:** if a file named `portable` or `portable.txt` sits next to the
+   executable, the folder is `<exe dir>\data` (created on first run). Folders with those
+   names do not trigger portable mode.
+4. Default OS app-data folder from `directories::ProjectDirs("com", "kesselsabacc",
+   "KesselSabacc")` (`%APPDATA%\kesselsabacc\KesselSabacc\data` on Windows).
+
+```powershell
+# Portable: drop an empty "portable" (or "portable.txt") file next to kessel-sabacc.exe.
+# Or pick a folder explicitly:
+.\kessel-sabacc.exe --data-dir D:\games\kessel-data
+```
+
+A missing or empty `--data-dir` value prints usage and exits with code 2.
 
 ## How to play online
 

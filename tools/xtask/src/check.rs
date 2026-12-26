@@ -338,12 +338,13 @@ impl<'c, 's> StyleVisitor<'c, 's> {
 			return;
 		}
 		let single_width = self.signature_single_line_width(start_line, last_line);
-		if single_width <= MAX_WIDTH {
+		let full_single_width = base * 4 + single_width + 2;
+		if full_single_width <= MAX_WIDTH {
 			self.ctx.error(
 				start_line,
 				1,
 				"signature-split",
-				format!("signature fits in {single_width} columns; keep it on one line"),
+				format!("signature fits in {full_single_width} columns; keep it on one line"),
 			);
 			return;
 		}

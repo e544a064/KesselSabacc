@@ -201,7 +201,7 @@ impl Gfx {
 }
 
 impl App {
-	pub fn new() -> App {
+	pub fn new(data_dir_override: Option<PathBuf>) -> App {
 		let runtime = (
 			tokio::runtime::Builder::new_multi_thread()
 			. enable_all()
@@ -209,16 +209,26 @@ impl App {
 			. build()
 			. expect("tokio runtime")
 		);
-		let (identity, prefs_path, initial_name, prefs_error) = match data_directory() {
+		let directory = crate::paths::default_data_directory(data_dir_override);
+		let (identity, prefs_path, initial_name, prefs_error) = match directory {
 			Some(dir) => {
-				let identity = load_or_create_identity(&dir).unwrap_or_else(|_| SecretKey::generate());
+				let (identity, identity_error) = match load_or_create_identity(&dir) {
+					Ok(identity) => (identity, None),
+					Err(err) => (
+						SecretKey::generate(),
+						Some(format!(
+							"Could not use data folder {}: {err:#}. Identity lasts for this session only.",
+							dir.display()
+						)),
+					),
+				};
 				let prefs = dir.join("prefs.txt");
 				let name = (
 					std::fs::read_to_string(&prefs)
 					. map(|text| text.trim().chars().take(20).collect::<String>())
 					. unwrap_or_default()
 				);
-				(identity, Some(prefs), name, None)
+				(identity, Some(prefs), name, identity_error)
 			}
 			None => (
 				SecretKey::generate(),
@@ -1410,19 +1420,6 @@ fn client_lobby_ui(ui: &mut egui::Ui, viewport: [f32; 2], lobby: &mut ClientLobb
 }
 
 // ---- persistence -----------------------------------------------------------------
-
-fn data_directory() -> Option<PathBuf> {
-	if let Ok(custom) = std::env::var("KESSEL_DATA_DIR") {
-		if !custom.trim().is_empty() {
-			return Some(PathBuf::from(custom));
-		}
-	}
-	directories::ProjectDirs::from(
-		"com",
-		"kesselsabacc",
-		"KesselSabacc",
-	).map(|dirs| dirs.data_dir().to_path_buf())
-}
 
 fn load_or_create_identity(dir: &Path) -> Result<SecretKey> {
 	std::fs::create_dir_all(dir).context("create data directory")?;

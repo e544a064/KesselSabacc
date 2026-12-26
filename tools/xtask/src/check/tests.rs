@@ -81,6 +81,11 @@ fn signatures_stay_on_one_line_or_use_block_layout() {
 	let wrapped = "fn f(\n\taaaaaaaaaaaaaaaaaa: u8,\n\tbbbbbbbbbbbbbbbbbb: u8,\n\tcccccccccccccccccc: u8,\n\tdddddddddddddddddd: u8,\n\teeeeeeeeeeeeeeeeee: u8,\n) -> u8 {\n\t1\n}\n";
 	assert_ok(wrapped);
 
+	// The indentation and trailing ` {` count toward the line width, so a
+	// wrapped method whose signature alone is under 110 columns still stays wrapped.
+	let indented = "impl X {\n\tfn handle_hello(\n\t\t&mut self,\n\t\tnode: EndpointId,\n\t\tname: String,\n\t\tversion: u16,\n\t\treply: oneshot::Sender<HelloReply>,\n\t) {\n\t}\n}\n";
+	assert_ok(indented);
+
 	let missing_comma = "fn f(\n\taaaaaaaaaaaaaaaaaa: u8,\n\tbbbbbbbbbbbbbbbbbb: u8,\n\tcccccccccccccccccc: u8,\n\tdddddddddddddddddd: u8,\n\teeeeeeeeeeeeeeeeee: u8\n) -> u8 {\n\t1\n}\n";
 	assert_has_rule(missing_comma, "signature-layout");
 }
