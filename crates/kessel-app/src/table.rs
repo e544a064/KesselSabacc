@@ -36,6 +36,10 @@ const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::
 const HAND_CARD_BASE_SIZE: [f32; 2] = [112.0, 156.0];
 const HAND_OUTSIDE_OFFSET: f32 = 124.0;
 const HAND_HIT_HALF: [f32; 2] = [58.0, 80.0];
+const OPPONENT_CARD_BASE_SIZE: [f32; 2] = [46.0, 64.0];
+const OPPONENT_CARD_INSIDE_OFFSET: f32 = 27.0;
+const OPPONENT_CARD_OUTSIDE_OFFSET: f32 = 81.0;
+const OPPONENT_CARD_Y_OFFSET: f32 = 12.0;
 
 #[derive(Default)]
 struct Outlines {
@@ -110,16 +114,49 @@ struct PendingDiscard {
 	sent: Instant,
 }
 
-struct FlyingDiscard {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardSlot {
+	Pile(PileSource),
+	HandInside(Family),
+	HandOutside(Family),
+	OpponentInside { seat: PlayerId, family: Family },
+	OpponentOutside { seat: PlayerId, family: Family },
+}
+
+#[derive(Clone, Copy)]
+enum FlightOutline {
+	None,
+	DiscardDrawn,
+	DiscardOld(Family),
+}
+
+impl FlightOutline {
+	fn strength(self, outlines: &Outlines) -> f32 {
+		match self {
+			FlightOutline::None => 0.0,
+			FlightOutline::DiscardDrawn => outlines.discard_drawn(),
+			FlightOutline::DiscardOld(family) => outlines.discard_old(family),
+		}
+	}
+}
+
+struct CardFlight {
 	card: Card,
-	family: Family,
-	from_drawn: bool,
+	from: CardSlot,
+	to: CardSlot,
+	from_face_up: bool,
+	to_face_up: bool,
+	fade_out: bool,
+	arc: f32,
+	outline: FlightOutline,
 	started: Instant,
 }
 
-struct HandSettle {
+struct OpponentDiscardWatch {
+	seat: PlayerId,
 	family: Family,
-	started: Instant,
+	source: PileSource,
+	drawn: Option<Card>,
 }
 
 #[derive(Default)]
@@ -142,8 +179,8 @@ pub struct TableScreen {
 	card_hover_frame: Option<Instant>,
 	discard_arrival: Option<Instant>,
 	pending_discard: Option<PendingDiscard>,
-	discard_ghost: Option<FlyingDiscard>,
-	hand_settle: Option<HandSettle>,
+	card_flights: Vec<CardFlight>,
+	opponent_discard_watch: Option<OpponentDiscardWatch>,
 }
 
 impl TableScreen {
@@ -162,8 +199,8 @@ impl TableScreen {
 			card_hover_frame: None,
 			discard_arrival: None,
 			pending_discard: None,
-			discard_ghost: None,
-			hand_settle: None,
+			card_flights: Vec::new(),
+			opponent_discard_watch: None,
 		}
 	}
 
@@ -183,6 +220,7 @@ impl TableScreen {
 		let now = Instant::now();
 		let view = self.session.view.clone();
 		let seats = self.session.seats.clone();
+		self.advance_opponent_discards(now, &view);
 		let page = viewport[0].max(1.0);
 		let page_h = viewport[1].max(1.0);
 		if page < 520.0 || (page < 780.0 && page_h > page) {
@@ -213,6 +251,21 @@ impl TableScreen {
 			if self.discard_arrival.is_none() {
 				self.discard_arrival = Some(now);
 				self.token_panel = false;
+				if let ViewPhase::Discard { family, source } = &view.phase {
+					if let Some(drawn) = view.pending_draw {
+						self.card_flights.push(CardFlight {
+							card: drawn,
+							from: CardSlot::Pile(*source),
+							to: CardSlot::HandOutside(*family),
+							from_face_up: true,
+							to_face_up: true,
+							fade_out: false,
+							arc: 22.0,
+							outline: FlightOutline::DiscardDrawn,
+							started: now,
+						});
+					}
+				}
 			}
 			let pending_expired = (
 				self
@@ -227,47 +280,51 @@ impl TableScreen {
 		} else {
 			self.discard_arrival = None;
 			if let Some(pending) = self.pending_discard.take() {
+				let discard_source = PileSource { family: pending.family, kind: PileKind::Discard };
 				match pending.pick {
 					DiscardPick::Drawn => {
-						self.discard_ghost = Some(FlyingDiscard {
+						self.card_flights.push(CardFlight {
 							card: pending.drawn_card,
-							family: pending.family,
-							from_drawn: true,
+							from: CardSlot::HandOutside(pending.family),
+							to: CardSlot::Pile(discard_source),
+							from_face_up: true,
+							to_face_up: true,
+							fade_out: true,
+							arc: 18.0,
+							outline: FlightOutline::DiscardDrawn,
 							started: now,
 						});
 					}
 					DiscardPick::FromHand => {
-						self.discard_ghost = Some(FlyingDiscard {
+						self.card_flights.push(CardFlight {
 							card: pending.old_card,
-							family: pending.family,
-							from_drawn: false,
+							from: CardSlot::HandInside(pending.family),
+							to: CardSlot::Pile(discard_source),
+							from_face_up: true,
+							to_face_up: true,
+							fade_out: true,
+							arc: 18.0,
+							outline: FlightOutline::DiscardOld(pending.family),
 							started: now,
 						});
-						self.hand_settle = Some(HandSettle { family: pending.family, started: now });
+						self.card_flights.push(CardFlight {
+							card: pending.drawn_card,
+							from: CardSlot::HandOutside(pending.family),
+							to: CardSlot::HandInside(pending.family),
+							from_face_up: true,
+							to_face_up: true,
+							fade_out: false,
+							arc: 4.0,
+							outline: FlightOutline::DiscardOld(pending.family),
+							started: now,
+						});
 					}
 				}
 			}
 		}
-		let ghost_finished = (
-			self
-			. discard_ghost
-			. as_ref()
-			. map(|ghost| flight_progress(ghost.started, now) >= 1.0)
-			. unwrap_or(false)
-		);
-		if ghost_finished {
-			self.discard_ghost = None;
-		}
-		let settle_finished = (
-			self
-			. hand_settle
-			. as_ref()
-			. map(|settle| flight_progress(settle.started, now) >= 1.0)
-			. unwrap_or(false)
-		);
-		if settle_finished {
-			self.hand_settle = None;
-		}
+		self
+		. card_flights
+		. retain(|flight| flight_progress(flight.started, now) < 1.0);
 		let arrival_done = (
 			self
 			. discard_arrival
@@ -461,11 +518,25 @@ impl TableScreen {
 			], name.clone(), layout.font(15.0), name_color, Align2::CENTER_CENTER));
 
 			// Cards: small, face down until the reveal.
-			let card_size = [layout.sc(46.0), layout.sc(64.0)];
+			let card_size = opponent_card_size(layout);
 			let card_face = player.hand;
 			for index in 0..2usize {
-				let cx = panel_center[0] + (index as f32 - 0.5) * layout.sc(54.0);
-				let cy = panel_center[1] - layout.sc(12.0);
+				let family = match index {
+					0 => Family::Sand,
+					_ => Family::Blood,
+				};
+				let settling = (
+					self
+					. card_flights
+					. iter()
+					. any(|flight| {
+						flight.to == CardSlot::OpponentInside { seat: slot.player, family }
+					})
+				);
+				if settling {
+					continue;
+				}
+				let [cx, cy] = opponent_card_center(panel_center, layout.s, family, false);
 				let face_up = (
 					revealed_phase
 					&& card_face.is_some()
@@ -475,6 +546,24 @@ impl TableScreen {
 				let face = card_face.as_ref().map(|hand| hand[index]);
 				let squash = if revealed_phase && card_face.is_some() { flip_squash } else { 1.0 };
 				draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, squash, ui_scale);
+			}
+			let draw_pending = (
+				self
+				. card_flights
+				. iter()
+				. any(|flight| {
+					matches!(flight.to, CardSlot::OpponentOutside { seat, .. } if seat == slot.player)
+				})
+			);
+			if let Some(watch) = &self.opponent_discard_watch {
+				if watch.seat == slot.player && !draw_pending {
+					let [cx, cy] = opponent_card_center(panel_center, layout.s, watch.family, true);
+					let (face, face_up) = match (watch.source.kind, watch.drawn) {
+						(PileKind::Discard, Some(card)) => (Some(card), true),
+						_ => (Some(Card::new(watch.family, CardKind::Number(1))), false),
+					};
+					draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, 1.0, ui_scale);
+				}
 			}
 
 			// Chips / hand pot.
@@ -771,32 +860,21 @@ impl TableScreen {
 				}
 				_ => None,
 			};
-			let arrival = (
-				self
-				. discard_arrival
-				. map(|started| flight_progress(started, now))
-				. unwrap_or(1.0)
-			);
 			for index in 0..2usize {
 				let family = match index {
 					0 => Family::Sand,
 					_ => Family::Blood,
 				};
-				let mut center = layout.hand_center(family);
-				if let Some(settle) = &self.hand_settle {
-					if settle.family == family {
-						let progress = flight_progress(settle.started, now);
-						if progress < 1.0 {
-							let eased = outline::smoothstep(progress);
-							let from = layout.outside_hand_center(family);
-							let to = layout.hand_center(family);
-							center = [
-								from[0] + (to[0] - from[0]) * eased,
-								from[1] + (to[1] - from[1]) * eased - layout.sc(4.0) * (PI * eased).sin(),
-							];
-						}
-					}
+				let settling = (
+					self
+					. card_flights
+					. iter()
+					. any(|flight| flight.to == CardSlot::HandInside(family))
+				);
+				if settling {
+					continue;
 				}
+				let mut center = layout.hand_center(family);
 				let choose = discard_draw.map(|(family, _, _)| family) == Some(family);
 				let hover = if choose { outline::smoothstep(self.card_hover[index]) } else { 0.0 };
 				center[1] -= layout.sc(8.0) * hover;
@@ -826,54 +904,40 @@ impl TableScreen {
 					ui_scale,
 				);
 			}
-			if let Some((family, source, drawn)) = discard_draw {
-				let source_slot = &layout.piles[pile_index_for(source)];
-				let from_center = layout.map(source_slot.center);
-				let to_center = layout.outside_hand_center(family);
-				let from_size = [
-					layout.sc(source_slot.half[0] * 2.0),
-					layout.sc(source_slot.half[1] * 2.0),
-				];
-				let eased = outline::smoothstep(arrival);
-				let mut center = [
-					from_center[0] + (to_center[0] - from_center[0]) * eased,
-					from_center[1] + (to_center[1] - from_center[1]) * eased
-						- layout.sc(22.0) * (PI * eased).sin(),
-				];
-				let mut card_size = [
-					from_size[0] + (hand_size[0] - from_size[0]) * eased,
-					from_size[1] + (hand_size[1] - from_size[1]) * eased,
-				];
-				let hover = if arrival >= 1.0 {
-					outline::smoothstep(self.card_hover[2])
-				} else {
-					0.0
-				};
-				center[1] -= layout.sc(8.0) * hover;
-				card_size = [
-					card_size[0] * (1.0 + 0.05 * hover),
-					card_size[1] * (1.0 + 0.05 * hover),
-				];
-				outline::draw(
-					shapes,
-					center,
-					card_size,
-					card_size[0] * 0.09,
-					self.outlines.discard_drawn(),
-					pulse,
-					layout.s,
+			if let Some((family, _source, drawn)) = discard_draw {
+				let arriving = (
+					self
+					. card_flights
+					. iter()
+					. any(|flight| flight.to == CardSlot::HandOutside(family))
 				);
-				draw_card(
-					shapes,
-					texts,
-					center,
-					card_size,
-					Some(drawn),
-					true,
-					1.0,
-					1.0,
-					ui_scale,
-				);
+				if !arriving {
+					let hover = outline::smoothstep(self.card_hover[2]);
+					let base_center = layout.outside_hand_center(family);
+					let center = [base_center[0], base_center[1] - layout.sc(8.0) * hover];
+					let grow = 1.0 + 0.05 * hover;
+					let card_size = [hand_size[0] * grow, hand_size[1] * grow];
+					outline::draw(
+						shapes,
+						center,
+						card_size,
+						card_size[0] * 0.09,
+						self.outlines.discard_drawn(),
+						pulse,
+						layout.s,
+					);
+					draw_card(
+						shapes,
+						texts,
+						center,
+						card_size,
+						Some(drawn),
+						true,
+						1.0,
+						1.0,
+						ui_scale,
+					);
+				}
 			}
 		} else if matches!(view.phase, ViewPhase::TokenPick) {
 			let center = layout.map([500.0, 520.0]);
@@ -952,64 +1016,8 @@ impl TableScreen {
 			_ => {}
 		}
 
-		if let Some(ghost) = &self.discard_ghost {
-			let progress = flight_progress(ghost.started, now);
-			if progress < 1.0 {
-				let eased = outline::smoothstep(progress);
-				let family = ghost.family;
-				let from_center = if ghost.from_drawn {
-					layout.outside_hand_center(family)
-				} else {
-					layout.hand_center(family)
-				};
-				let target_source = PileSource { family, kind: PileKind::Discard };
-				let target_slot = &layout.piles[pile_index_for(target_source)];
-				let to_center = layout.map(target_slot.center);
-				let hand_size = layout.hand_card_size();
-				let pile_size = [
-					layout.sc(target_slot.half[0] * 2.0),
-					layout.sc(target_slot.half[1] * 2.0),
-				];
-				let center = [
-					from_center[0] + (to_center[0] - from_center[0]) * eased,
-					from_center[1] + (to_center[1] - from_center[1]) * eased
-						- layout.sc(18.0) * (PI * eased).sin(),
-				];
-				let size = [
-					hand_size[0] + (pile_size[0] - hand_size[0]) * eased,
-					hand_size[1] + (pile_size[1] - hand_size[1]) * eased,
-				];
-				let fade = if progress > 0.82 {
-					1.0 - outline::smoothstep((progress - 0.82) / 0.18)
-				} else {
-					1.0
-				};
-				let outline_strength = if ghost.from_drawn {
-					self.outlines.discard_drawn()
-				} else {
-					self.outlines.discard_old(family)
-				};
-				outline::draw(
-					shapes,
-					center,
-					size,
-					size[0] * 0.09,
-					outline_strength * fade,
-					pulse,
-					layout.s,
-				);
-				draw_card(
-					shapes,
-					texts,
-					center,
-					size,
-					Some(ghost.card),
-					true,
-					fade,
-					1.0,
-					ui_scale,
-				);
-			}
+		for flight in &self.card_flights {
+			draw_card_flight(shapes, texts, layout, &self.outlines, pulse, ui_scale, now, flight);
 		}
 	}
 
@@ -1042,6 +1050,102 @@ impl TableScreen {
 			*progress = advance_toward(*progress, target, step);
 		}
 	}
+
+	fn advance_opponent_discards(&mut self, now: Instant, view: &PlayerView) {
+		let current = match &view.phase {
+			ViewPhase::Discard { family, source } => {
+				view
+				. active
+				. filter(|seat| *seat != view.you)
+				. map(|seat| OpponentDiscardWatch {
+					seat,
+					family: *family,
+					source: *source,
+					drawn: if source.kind == PileKind::Discard { view.pending_draw } else { None },
+				})
+			}
+			_ => None,
+		};
+		let same = match (&self.opponent_discard_watch, &current) {
+			(Some(old), Some(new)) => {
+				old.seat == new.seat
+				&& old.family == new.family
+				&& old.source == new.source
+			}
+			(None, None) => true,
+			_ => false,
+		};
+		if !same {
+			if let Some(old) = self.opponent_discard_watch.take() {
+				if let Some(card) = view.piles.family(old.family).discard_top {
+					let drawn_discarded = (
+						old.source.kind == PileKind::Discard && old.drawn == Some(card)
+					);
+					let from_outside = old.source.kind == PileKind::Draw || drawn_discarded;
+					let discard_source = PileSource { family: old.family, kind: PileKind::Discard };
+					self.card_flights.push(CardFlight {
+						card,
+						from: if from_outside {
+							CardSlot::OpponentOutside { seat: old.seat, family: old.family }
+						} else {
+							CardSlot::OpponentInside { seat: old.seat, family: old.family }
+						},
+						to: CardSlot::Pile(discard_source),
+						from_face_up: true,
+						to_face_up: true,
+						fade_out: true,
+						arc: 18.0,
+						outline: FlightOutline::None,
+						started: now,
+					});
+					if old.source.kind == PileKind::Discard {
+						if let Some(drawn) = old.drawn {
+							if drawn != card {
+								self.card_flights.push(CardFlight {
+									card: drawn,
+									from: CardSlot::OpponentOutside {
+										seat: old.seat,
+										family: old.family,
+									},
+									to: CardSlot::OpponentInside {
+										seat: old.seat,
+										family: old.family,
+									},
+									from_face_up: true,
+									to_face_up: false,
+									fade_out: false,
+									arc: 4.0,
+									outline: FlightOutline::None,
+									started: now,
+								});
+							}
+						}
+					}
+				}
+			}
+			if let Some(new) = current {
+				let face_up = new.source.kind == PileKind::Discard;
+				let card = if face_up {
+					new.drawn.unwrap_or(Card::new(new.family, CardKind::Number(1)))
+				} else {
+					Card::new(new.family, CardKind::Number(1))
+				};
+				self.card_flights.push(CardFlight {
+					card,
+					from: CardSlot::Pile(new.source),
+					to: CardSlot::OpponentOutside { seat: new.seat, family: new.family },
+					from_face_up: face_up,
+					to_face_up: face_up,
+					fade_out: false,
+					arc: 22.0,
+					outline: FlightOutline::None,
+					started: now,
+				});
+				self.opponent_discard_watch = Some(new);
+			}
+		}
+	}
+
 
 	fn pile_hover_callout(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
 		for (index, progress) in self.pile_hover.iter().enumerate() {
@@ -1903,6 +2007,30 @@ impl Layout {
 		self.hit(rect, pos)
 	}
 
+	fn slot_rect(&self, slot: CardSlot) -> Option<([f32; 2], [f32; 2])> {
+		match slot {
+			CardSlot::Pile(source) => {
+				let pile = &self.piles[pile_index_for(source)];
+				Some((
+					self.map(pile.center),
+					[self.sc(pile.half[0] * 2.0), self.sc(pile.half[1] * 2.0)],
+				))
+			}
+			CardSlot::HandInside(family) => Some((self.hand_center(family), self.hand_card_size())),
+			CardSlot::HandOutside(family) => {
+				Some((self.outside_hand_center(family), self.hand_card_size()))
+			}
+			CardSlot::OpponentInside { seat, family } => {
+				let center = opponent_panel_center(self, seat)?;
+				Some((opponent_card_center(center, self.s, family, false), opponent_card_size(self)))
+			}
+			CardSlot::OpponentOutside { seat, family } => {
+				let center = opponent_panel_center(self, seat)?;
+				Some((opponent_card_center(center, self.s, family, true), opponent_card_size(self)))
+			}
+		}
+	}
+
 	fn map(&self, base: [f32; 2]) -> [f32; 2] {
 		[self.ox + base[0] * self.s, self.oy + base[1] * self.s]
 	}
@@ -1924,6 +2052,113 @@ impl Layout {
 	fn pile_hit(&self, slot: &PileSlot, pos: [f32; 2]) -> bool {
 		let rect = BaseRect { center: slot.center, half: [slot.half[0] + 8.0, slot.half[1] + 10.0] };
 		self.hit(rect, pos)
+	}
+}
+
+fn opponent_panel_center(layout: &Layout, seat: PlayerId) -> Option<[f32; 2]> {
+	layout
+	. opponents
+	. iter()
+	. find(|slot| slot.player == seat)
+	. map(|slot| layout.map(slot.center))
+}
+
+fn opponent_card_center(panel_center: [f32; 2], scale: f32, family: Family, outside: bool) -> [f32; 2] {
+	let direction = match family {
+		Family::Sand => -1.0,
+		Family::Blood => 1.0,
+	};
+	let offset = if outside {
+		OPPONENT_CARD_OUTSIDE_OFFSET
+	} else {
+		OPPONENT_CARD_INSIDE_OFFSET
+	};
+	[
+		panel_center[0] + direction * offset * scale,
+		panel_center[1] - OPPONENT_CARD_Y_OFFSET * scale,
+	]
+}
+
+fn opponent_card_size(layout: &Layout) -> [f32; 2] {
+	[
+		layout.sc(OPPONENT_CARD_BASE_SIZE[0]),
+		layout.sc(OPPONENT_CARD_BASE_SIZE[1]),
+	]
+}
+
+fn draw_card_flight(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	outlines: &Outlines,
+	pulse: f32,
+	ui_scale: f32,
+	now: Instant,
+	flight: &CardFlight,
+) {
+	let progress = flight_progress(flight.started, now);
+	if progress >= 1.0 {
+		return;
+	}
+	let Some((from_center, from_size)) = layout.slot_rect(flight.from) else {
+		return;
+	};
+	let Some((to_center, to_size)) = layout.slot_rect(flight.to) else {
+		return;
+	};
+	let eased = outline::smoothstep(progress);
+	let center = [
+		from_center[0] + (to_center[0] - from_center[0]) * eased,
+		from_center[1] + (to_center[1] - from_center[1]) * eased
+			- layout.sc(flight.arc) * (PI * eased).sin(),
+	];
+	let size = [
+		from_size[0] + (to_size[0] - from_size[0]) * eased,
+		from_size[1] + (to_size[1] - from_size[1]) * eased,
+	];
+	let fade = if flight.fade_out && progress > 0.82 {
+		1.0 - outline::smoothstep((progress - 0.82) / 0.18)
+	} else {
+		1.0
+	};
+	let outline_strength = flight.outline.strength(outlines) * fade;
+	outline::draw(
+		shapes,
+		center,
+		size,
+		size[0] * 0.09,
+		outline_strength,
+		pulse,
+		layout.s,
+	);
+	let from_up = if flight.from_face_up { 1.0 } else { 0.0 };
+	let to_up = if flight.to_face_up { 1.0 } else { 0.0 };
+	let face_up = from_up + (to_up - from_up) * eased;
+	if face_up > 0.001 {
+		draw_card(
+			shapes,
+			texts,
+			center,
+			size,
+			Some(flight.card),
+			true,
+			fade * face_up,
+			1.0,
+			ui_scale,
+		);
+	}
+	if face_up < 0.999 {
+		draw_card(
+			shapes,
+			texts,
+			center,
+			size,
+			Some(flight.card),
+			false,
+			fade * (1.0 - face_up),
+			1.0,
+			ui_scale,
+		);
 	}
 }
 
