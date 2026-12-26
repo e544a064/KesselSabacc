@@ -30,15 +30,20 @@ use crate::session::TableSession;
 
 const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
-const PILE_HOVER_SECONDS: f32 = 0.2;
+const HOVER_SECONDS: f32 = 0.2;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
+const HAND_CARD_BASE_SIZE: [f32; 2] = [112.0, 156.0];
+const HAND_OUTSIDE_OFFSET: f32 = 124.0;
+const HAND_HIT_HALF: [f32; 2] = [58.0, 80.0];
 
 #[derive(Default)]
 struct Outlines {
 	seats: [outline::Outline; 4],
 	hand: outline::Outline,
 	piles: [outline::Outline; 4],
+	discard_old: [outline::Outline; 2],
+	discard_drawn: outline::Outline,
 	frame: Option<Instant>,
 }
 
@@ -69,6 +74,18 @@ impl Outlines {
 		for (index, pile) in self.piles.iter_mut().enumerate() {
 			pile.animate(legal_pile(view, pile_source(index)), dt);
 		}
+		let discard_family = match &view.phase {
+			ViewPhase::Discard { family, .. }
+				if view.active == Some(view.you) && view.pending_draw.is_some() =>
+			{
+				Some(*family)
+			}
+			_ => None,
+		};
+		for (index, outline) in self.discard_old.iter_mut().enumerate() {
+			outline.animate(discard_family.map(|family| family.index()) == Some(index), dt);
+		}
+		self.discard_drawn.animate(discard_family.is_some(), dt);
 	}
 
 	fn seat(&self, seat: usize) -> f32 {
@@ -82,6 +99,34 @@ impl Outlines {
 	fn pile(&self, index: usize) -> f32 {
 		self.piles[index].strength()
 	}
+
+	fn discard_old(&self, family: Family) -> f32 {
+		self.discard_old[family.index()].strength()
+	}
+
+	fn discard_drawn(&self) -> f32 {
+		self.discard_drawn.strength()
+	}
+}
+
+struct PendingDiscard {
+	pick: DiscardPick,
+	family: Family,
+	old_card: Card,
+	drawn_card: Card,
+	sent: Instant,
+}
+
+struct FlyingDiscard {
+	card: Card,
+	family: Family,
+	from_drawn: bool,
+	started: Instant,
+}
+
+struct HandSettle {
+	family: Family,
+	started: Instant,
 }
 
 #[derive(Default)]
@@ -98,8 +143,14 @@ pub struct TableScreen {
 	pick_selection: Vec<ShiftToken>,
 	last_token_clicked: Option<ShiftToken>,
 	pile_hover: [f32; 4],
+	card_hover: [f32; 3],
 	outlines: Outlines,
 	hover_frame: Option<Instant>,
+	card_hover_frame: Option<Instant>,
+	discard_arrival: Option<Instant>,
+	pending_discard: Option<PendingDiscard>,
+	discard_ghost: Option<FlyingDiscard>,
+	hand_settle: Option<HandSettle>,
 }
 
 impl TableScreen {
@@ -112,8 +163,14 @@ impl TableScreen {
 			pick_selection: Vec::new(),
 			last_token_clicked: None,
 			pile_hover: [0.0; 4],
+			card_hover: [0.0; 3],
 			outlines: Outlines::default(),
 			hover_frame: None,
+			card_hover_frame: None,
+			discard_arrival: None,
+			pending_discard: None,
+			discard_ghost: None,
+			hand_settle: None,
 		}
 	}
 
@@ -144,16 +201,87 @@ impl TableScreen {
 		// 1. What kind of interaction is open right now?
 		let connected = self.session.is_connected();
 		let phase = &view.phase;
+		let discard_active = (
+			matches!(phase, ViewPhase::Discard { .. })
+			&& view.active == Some(view.you)
+			&& view.pending_draw.is_some()
+		);
 		let pick_modal = matches!(phase, ViewPhase::TokenPick) && !view.your_picked;
-		let discard_modal = matches!(phase, ViewPhase::Discard { .. }) && view.active == Some(view.you);
 		let roll_modal = matches!(phase, ViewPhase::TokenRoll { .. }) && view.active == Some(view.you);
 		let reveal_modal = (
 			matches!(phase, ViewPhase::Reveal)
 			&& view.dice_offer.map(|offer| offer.player) == Some(view.you)
 		);
 		let summary_modal = matches!(phase, ViewPhase::RoundEnd | ViewPhase::GameOver);
-		let modal_open = pick_modal || discard_modal || roll_modal || reveal_modal || summary_modal;
+		let modal_open = pick_modal || roll_modal || reveal_modal || summary_modal;
 		let overlays_open = modal_open || self.token_panel || self.show_rules;
+
+		if discard_active {
+			if self.discard_arrival.is_none() {
+				self.discard_arrival = Some(now);
+				self.token_panel = false;
+			}
+			let pending_expired = (
+				self
+				. pending_discard
+				. as_ref()
+				. map(|pending| now.duration_since(pending.sent).as_secs_f32() > 2.0)
+				. unwrap_or(false)
+			);
+			if pending_expired {
+				self.pending_discard = None;
+			}
+		} else {
+			self.discard_arrival = None;
+			if let Some(pending) = self.pending_discard.take() {
+				match pending.pick {
+					DiscardPick::Drawn => {
+						self.discard_ghost = Some(FlyingDiscard {
+							card: pending.drawn_card,
+							family: pending.family,
+							from_drawn: true,
+							started: now,
+						});
+					}
+					DiscardPick::FromHand => {
+						self.discard_ghost = Some(FlyingDiscard {
+							card: pending.old_card,
+							family: pending.family,
+							from_drawn: false,
+							started: now,
+						});
+						self.hand_settle = Some(HandSettle { family: pending.family, started: now });
+					}
+				}
+			}
+		}
+		let ghost_finished = (
+			self
+			. discard_ghost
+			. as_ref()
+			. map(|ghost| flight_progress(ghost.started, now) >= 1.0)
+			. unwrap_or(false)
+		);
+		if ghost_finished {
+			self.discard_ghost = None;
+		}
+		let settle_finished = (
+			self
+			. hand_settle
+			. as_ref()
+			. map(|settle| flight_progress(settle.started, now) >= 1.0)
+			. unwrap_or(false)
+		);
+		if settle_finished {
+			self.hand_settle = None;
+		}
+		let arrival_done = (
+			self
+			. discard_arrival
+			. map(|started| flight_progress(started, now) >= 1.0)
+			. unwrap_or(true)
+		);
+		let discard_ready = discard_active && arrival_done && self.pending_discard.is_none();
 		let hover_allowed = connected && !overlays_open && !ctx.egui_wants_pointer_input();
 		let pointer = ctx.input(|input| input.pointer.hover_pos());
 		let hovered = if hover_allowed {
@@ -161,9 +289,15 @@ impl TableScreen {
 		} else {
 			None
 		};
+		let hovered_card = if hover_allowed && discard_ready {
+			pointer.and_then(|pos| discard_hover_slot(&layout, &view, [pos.x, pos.y]))
+		} else {
+			None
+		};
 		self.advance_pile_hover(now, hovered);
+		self.advance_card_hover(now, hovered_card);
 		self.outlines.advance(now, &view);
-		if hovered.is_some() {
+		if hovered.is_some() || hovered_card.is_some() {
 			ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
 		}
 
@@ -175,9 +309,12 @@ impl TableScreen {
 		));
 		paint_texts(&painter, &out.texts);
 
-		// 3. Pile clicks (only when nothing else is in the way and we are online).
+		// 3. Pile and discard clicks (only when nothing else is in the way and we are online).
 		if connected && !overlays_open {
 			self.handle_pile_click(ctx, &layout, &view);
+		}
+		if connected && !overlays_open && discard_ready {
+			self.handle_discard_click(ctx, &layout, &view, now);
 		}
 
 		// 4. HUD and overlays.
@@ -193,9 +330,6 @@ impl TableScreen {
 		if pick_modal {
 			self.token_pick_window(ctx, &view, [page, page_h]);
 		}
-		if discard_modal {
-			self.discard_window(ctx, &view, &seats, page);
-		}
 		if roll_modal {
 			self.prime_window(ctx, &view, page);
 		}
@@ -207,6 +341,9 @@ impl TableScreen {
 		}
 		if connected && !overlays_open {
 			self.pile_hover_callout(ctx, &layout, &view);
+			if discard_active {
+				self.discard_hover_callout(ctx, &layout, &view);
+			}
 		}
 	}
 
@@ -630,20 +767,60 @@ impl TableScreen {
 			played_y -= layout.sc(19.0);
 		}
 
-		// My hand: face up, larger. Show a brief pop when the view changed.
+		// My hand: face up, larger. Drawn cards sit outside their family until discarded.
 		if let Some(hand) = view.your_hand {
 			let hand_glow = self.outlines.hand();
+			let hand_size = layout.hand_card_size();
+			let discard_draw = match &view.phase {
+				ViewPhase::Discard { family, source }
+					if view.active == Some(view.you) && view.pending_draw.is_some() =>
+				{
+					view.pending_draw.map(|card| (*family, *source, card))
+				}
+				_ => None,
+			};
+			let arrival = (
+				self
+				. discard_arrival
+				. map(|started| flight_progress(started, now))
+				. unwrap_or(1.0)
+			);
 			for index in 0..2usize {
-				let center = layout.map(layout.my_hand_centers[index]);
-				let base_size = [layout.sc(112.0), layout.sc(156.0)];
-				let squash = 1.0;
-				let card_size = if index == 0 { [base_size[0] * pop, base_size[1] * pop] } else { base_size };
+				let family = match index {
+					0 => Family::Sand,
+					_ => Family::Blood,
+				};
+				let mut center = layout.hand_center(family);
+				if let Some(settle) = &self.hand_settle {
+					if settle.family == family {
+						let progress = flight_progress(settle.started, now);
+						if progress < 1.0 {
+							let eased = outline::smoothstep(progress);
+							let from = layout.outside_hand_center(family);
+							let to = layout.hand_center(family);
+							center = [
+								from[0] + (to[0] - from[0]) * eased,
+								from[1] + (to[1] - from[1]) * eased - layout.sc(4.0) * (PI * eased).sin(),
+							];
+						}
+					}
+				}
+				let choose = discard_draw.map(|(family, _, _)| family) == Some(family);
+				let hover = if choose { outline::smoothstep(self.card_hover[index]) } else { 0.0 };
+				center[1] -= layout.sc(8.0) * hover;
+				let grow = (
+					(if index == 0 { pop } else { 1.0 }) * (1.0 + 0.05 * hover)
+				);
+				let card_size = [hand_size[0] * grow, hand_size[1] * grow];
+				let outline_strength = (
+					(hand_glow + self.outlines.discard_old(family)).min(1.0)
+				);
 				outline::draw(
 					shapes,
 					center,
 					card_size,
 					card_size[0] * 0.09,
-					hand_glow,
+					outline_strength,
 					pulse,
 					layout.s,
 				);
@@ -655,7 +832,56 @@ impl TableScreen {
 					Some(hand[index]),
 					true,
 					1.0,
-					squash,
+					1.0,
+					ui_scale,
+				);
+			}
+			if let Some((family, source, drawn)) = discard_draw {
+				let source_slot = &layout.piles[pile_index_for(source)];
+				let from_center = layout.map(source_slot.center);
+				let to_center = layout.outside_hand_center(family);
+				let from_size = [
+					layout.sc(source_slot.half[0] * 2.0),
+					layout.sc(source_slot.half[1] * 2.0),
+				];
+				let eased = outline::smoothstep(arrival);
+				let mut center = [
+					from_center[0] + (to_center[0] - from_center[0]) * eased,
+					from_center[1] + (to_center[1] - from_center[1]) * eased
+						- layout.sc(22.0) * (PI * eased).sin(),
+				];
+				let mut card_size = [
+					from_size[0] + (hand_size[0] - from_size[0]) * eased,
+					from_size[1] + (hand_size[1] - from_size[1]) * eased,
+				];
+				let hover = if arrival >= 1.0 {
+					outline::smoothstep(self.card_hover[2])
+				} else {
+					0.0
+				};
+				center[1] -= layout.sc(8.0) * hover;
+				card_size = [
+					card_size[0] * (1.0 + 0.05 * hover),
+					card_size[1] * (1.0 + 0.05 * hover),
+				];
+				outline::draw(
+					shapes,
+					center,
+					card_size,
+					card_size[0] * 0.09,
+					self.outlines.discard_drawn(),
+					pulse,
+					layout.s,
+				);
+				draw_card(
+					shapes,
+					texts,
+					center,
+					card_size,
+					Some(drawn),
+					true,
+					1.0,
+					1.0,
 					ui_scale,
 				);
 			}
@@ -735,6 +961,66 @@ impl TableScreen {
 			}
 			_ => {}
 		}
+
+		if let Some(ghost) = &self.discard_ghost {
+			let progress = flight_progress(ghost.started, now);
+			if progress < 1.0 {
+				let eased = outline::smoothstep(progress);
+				let family = ghost.family;
+				let from_center = if ghost.from_drawn {
+					layout.outside_hand_center(family)
+				} else {
+					layout.hand_center(family)
+				};
+				let target_source = PileSource { family, kind: PileKind::Discard };
+				let target_slot = &layout.piles[pile_index_for(target_source)];
+				let to_center = layout.map(target_slot.center);
+				let hand_size = layout.hand_card_size();
+				let pile_size = [
+					layout.sc(target_slot.half[0] * 2.0),
+					layout.sc(target_slot.half[1] * 2.0),
+				];
+				let center = [
+					from_center[0] + (to_center[0] - from_center[0]) * eased,
+					from_center[1] + (to_center[1] - from_center[1]) * eased
+						- layout.sc(18.0) * (PI * eased).sin(),
+				];
+				let size = [
+					hand_size[0] + (pile_size[0] - hand_size[0]) * eased,
+					hand_size[1] + (pile_size[1] - hand_size[1]) * eased,
+				];
+				let fade = if progress > 0.82 {
+					1.0 - outline::smoothstep((progress - 0.82) / 0.18)
+				} else {
+					1.0
+				};
+				let outline_strength = if ghost.from_drawn {
+					self.outlines.discard_drawn()
+				} else {
+					self.outlines.discard_old(family)
+				};
+				outline::draw(
+					shapes,
+					center,
+					size,
+					size[0] * 0.09,
+					outline_strength * fade,
+					pulse,
+					layout.s,
+				);
+				draw_card(
+					shapes,
+					texts,
+					center,
+					size,
+					Some(ghost.card),
+					true,
+					fade,
+					1.0,
+					ui_scale,
+				);
+			}
+		}
 	}
 
 	fn advance_pile_hover(&mut self, now: Instant, hovered: Option<usize>) {
@@ -745,9 +1031,24 @@ impl TableScreen {
 			. unwrap_or(0.0)
 		);
 		self.hover_frame = Some(now);
-		let step = dt / PILE_HOVER_SECONDS;
+		let step = dt / HOVER_SECONDS;
 		for (index, progress) in self.pile_hover.iter_mut().enumerate() {
 			let target = if hovered == Some(index) { 1.0 } else { 0.0 };
+			*progress = advance_toward(*progress, target, step);
+		}
+	}
+
+	fn advance_card_hover(&mut self, now: Instant, hovered: Option<usize>) {
+		let dt = (
+			self
+			. card_hover_frame
+			. map(|previous| now.duration_since(previous).as_secs_f32().min(0.05))
+			. unwrap_or(0.0)
+		);
+		self.card_hover_frame = Some(now);
+		let step = dt / HOVER_SECONDS;
+		for (slot, progress) in self.card_hover.iter_mut().enumerate() {
+			let target = if hovered == Some(slot) { 1.0 } else { 0.0 };
 			*progress = advance_toward(*progress, target, step);
 		}
 	}
@@ -787,21 +1088,60 @@ impl TableScreen {
 		}
 	}
 
-	fn handle_pile_click(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView) {
-		let click = ctx.input(|input| {
-			if input.pointer.primary_released() && !input.pointer.is_decidedly_dragging() {
-				input.pointer.interact_pos()
-			} else {
-				None
+	fn discard_hover_callout(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		let family = match &view.phase {
+			ViewPhase::Discard { family, .. } => *family,
+			_ => return,
+		};
+		let Some(drawn) = view.pending_draw else {
+			return;
+		};
+		let Some(hand) = view.your_hand else {
+			return;
+		};
+		let targets = [
+			(family.index(), layout.hand_center(family), hand[family.index()]),
+			(2, layout.outside_hand_center(family), drawn),
+		];
+		for (slot, center, card) in targets {
+			let eased = outline::smoothstep(self.card_hover[slot]);
+			if eased <= 0.01 {
+				continue;
 			}
-		});
-		let Some(pos) = click else {
+			let lift_y = (
+				layout.sc(HAND_CARD_BASE_SIZE[1] * 0.5) + layout.sc(18.0) - layout.sc(6.0) * (1.0 - eased)
+			);
+			let anchor = [center[0], center[1] - lift_y];
+			let font = layout.font(12.5).max(10.0);
+			let text = format!("Click to discard {}", card_name(&card));
+			let alpha = eased.clamp(0.0, 1.0);
+			let fill = Color32::from_rgba_unmultiplied(22, 26, 40, (245.0 * alpha) as u8);
+			let stroke = c32(GOLD.with_alpha(0.75 * alpha));
+			egui::Area::new(egui::Id::unique(("discard_hover_tip", slot)))
+			. order(egui::Order::Tooltip)
+			. fixed_pos(egui::pos2(anchor[0], anchor[1]))
+			. pivot(Align2::CENTER_BOTTOM)
+			. interactable(false)
+			. show(ctx, |ui| {
+				egui::Frame::new()
+				. fill(fill)
+				. stroke(egui::Stroke::new(1.0, stroke))
+				. corner_radius(egui::CornerRadius::same(9))
+				. inner_margin(egui::Margin::symmetric(10, 5))
+				. show(ui, |ui| {
+					ui.label(RichText::new(text).size(font).color(c32(CREAM.with_alpha(alpha))));
+				});
+			});
+		}
+	}
+
+	fn handle_pile_click(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		let Some(pos) = click_pointer(ctx) else {
 			return;
 		};
 		if ctx.egui_wants_pointer_input() {
 			return;
 		}
-		let pos = [pos.x, pos.y];
 		for (index, slot) in layout.piles.iter().enumerate() {
 			if layout.pile_hit(slot, pos) {
 				let source = pile_source(index);
@@ -811,6 +1151,44 @@ impl TableScreen {
 				return;
 			}
 		}
+	}
+
+	fn handle_discard_click(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView, now: Instant) {
+		if self.pending_discard.is_some() {
+			return;
+		}
+		let Some(pos) = click_pointer(ctx) else {
+			return;
+		};
+		if ctx.egui_wants_pointer_input() {
+			return;
+		}
+		let Some(slot) = discard_hover_slot(layout, view, pos) else {
+			return;
+		};
+		let family = match &view.phase {
+			ViewPhase::Discard { family, .. } => *family,
+			_ => return,
+		};
+		let Some(drawn) = view.pending_draw else {
+			return;
+		};
+		let Some(hand) = view.your_hand else {
+			return;
+		};
+		let pick = if slot == 2 { DiscardPick::Drawn } else { DiscardPick::FromHand };
+		let action = Action::Discard { pick };
+		if !view.legal.contains(&action) {
+			return;
+		}
+		self.session.send(action);
+		self.pending_discard = Some(PendingDiscard {
+			pick,
+			family,
+			old_card: hand[family.index()],
+			drawn_card: drawn,
+			sent: now,
+		});
 	}
 
 	// ---- HUD ---------------------------------------------------------------------
@@ -973,7 +1351,10 @@ impl TableScreen {
 				}
 			} else if view.active == Some(view.you) {
 				match &view.phase {
-					ViewPhase::Discard { .. } => "Choose which card to discard.".to_string(),
+					ViewPhase::Discard { family, .. } => format!(
+						"Click either outlined {} card to discard it.",
+						family.name(),
+					),
 					ViewPhase::TokenRoll { token, .. } => format!("Choose a die for {}.", token.name()),
 					ViewPhase::Reveal => "Choose a die value for your Imposter.".to_string(),
 					_ => String::new(),
@@ -1138,72 +1519,6 @@ impl TableScreen {
 			}
 			if self.session.view.your_picked {
 				ui.label(RichText::new("Waiting for the other players...").size(small).color(c32(TEXT_DIM)));
-			}
-		});
-	}
-
-	fn discard_window(&mut self, ctx: &Context, view: &PlayerView, seats: &[SeatDisplay], screen_w: f32) {
-		let _ = seats;
-		let font = (screen_w / 70.0).clamp(11.0, 16.0);
-		let small = (font * 0.88).max(10.0);
-		let family = match &view.phase {
-			ViewPhase::Discard { family, .. } => *family,
-			_ => return,
-		};
-		let drawn = view.pending_draw;
-		let held = view.your_hand.map(|hand| hand[family.index()]);
-		egui::Window::new("Draw: keep or discard?")
-		. collapsible(false)
-		. resizable(false)
-		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-		. show(ctx, |ui| {
-			ui.set_max_width(420.0);
-			if let Some(drawn) = drawn {
-				ui.label(RichText::new(format!(
-					"You drew {}.",
-					card_name(&drawn),
-				)).size(font).color(c32(CREAM)));
-			} else {
-				ui.label(RichText::new("Choose what to discard.").size(font));
-			}
-			ui.add_space(6.0);
-			if let Some(held) = held {
-				ui.label(RichText::new(format!(
-					"Your {} in hand is the {}.",
-					family.name().to_lowercase(),
-					card_name(&held),
-				)).size(small).color(c32(TEXT_DIM)));
-			}
-			ui.add_space(8.0);
-			let height = (font * 2.4).max(30.0);
-			if (
-				ui
-				. add_enabled(
-					drawn.is_some(),
-					egui::Button::new(
-						RichText::new(format!("Discard the drawn {}", family.name().to_lowercase()))
-						. size(font),
-					)
-					. min_size(egui::vec2(360.0, height)),
-				)
-				. clicked()
-			) {
-				self.session.send(Action::Discard { pick: DiscardPick::Drawn });
-			}
-			let keep_label = match held {
-				Some(card) => format!("Keep the drawn card, discard the {}", card_name(&card)),
-				None => "Keep the drawn card".to_string(),
-			};
-			if (
-				ui
-				. add_enabled(
-					drawn.is_some(),
-					egui::Button::new(RichText::new(keep_label).size(font))
-					. min_size(egui::vec2(360.0, height)),
-				)
-				. clicked()
-			) {
-				self.session.send(Action::Discard { pick: DiscardPick::FromHand });
 			}
 		});
 	}
@@ -1568,6 +1883,36 @@ impl Layout {
 		}
 	}
 
+	fn hand_base_center(&self, family: Family) -> [f32; 2] {
+		self.my_hand_centers[family.index()]
+	}
+
+	fn outside_hand_base_center(&self, family: Family) -> [f32; 2] {
+		let base = self.hand_base_center(family);
+		let offset = match family {
+			Family::Sand => -HAND_OUTSIDE_OFFSET,
+			Family::Blood => HAND_OUTSIDE_OFFSET,
+		};
+		[base[0] + offset, base[1]]
+	}
+
+	fn hand_center(&self, family: Family) -> [f32; 2] {
+		self.map(self.hand_base_center(family))
+	}
+
+	fn outside_hand_center(&self, family: Family) -> [f32; 2] {
+		self.map(self.outside_hand_base_center(family))
+	}
+
+	fn hand_card_size(&self) -> [f32; 2] {
+		[self.sc(HAND_CARD_BASE_SIZE[0]), self.sc(HAND_CARD_BASE_SIZE[1])]
+	}
+
+	fn hand_hit(&self, base_center: [f32; 2], pos: [f32; 2]) -> bool {
+		let rect = BaseRect { center: base_center, half: HAND_HIT_HALF };
+		self.hit(rect, pos)
+	}
+
 	fn map(&self, base: [f32; 2]) -> [f32; 2] {
 		[self.ox + base[0] * self.s, self.oy + base[1] * self.s]
 	}
@@ -1608,6 +1953,48 @@ fn hovered_pile(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> Option
 		}
 	}
 	None
+}
+
+fn pile_index_for(source: PileSource) -> usize {
+	for index in 0..4 {
+		if PILE_FAMILIES[index] == source.family && PILE_KINDS[index] == source.kind {
+			return index;
+		}
+	}
+	0
+}
+
+fn discard_hover_slot(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> Option<usize> {
+	let family = match &view.phase {
+		ViewPhase::Discard { family, .. } => *family,
+		_ => return None,
+	};
+	if view.active != Some(view.you) || view.pending_draw.is_none() {
+		return None;
+	}
+	if layout.hand_hit(layout.outside_hand_base_center(family), pointer) {
+		return Some(2);
+	}
+	if layout.hand_hit(layout.hand_base_center(family), pointer) {
+		return Some(family.index());
+	}
+	None
+}
+
+fn flight_progress(started: Instant, now: Instant) -> f32 {
+	(now.duration_since(started).as_secs_f32() / outline::OUTLINE_SECONDS).clamp(0.0, 1.0)
+}
+
+fn click_pointer(ctx: &Context) -> Option<[f32; 2]> {
+	let click = ctx.input(|input| {
+		if input.pointer.primary_released() && !input.pointer.is_decidedly_dragging() {
+			input.pointer.interact_pos()
+		} else {
+			None
+		}
+	});
+	let pos = click?;
+	Some([pos.x, pos.y])
 }
 
 fn advance_toward(current: f32, target: f32, step: f32) -> f32 {
