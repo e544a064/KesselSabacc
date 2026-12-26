@@ -45,7 +45,6 @@ const MY_PANEL_CENTER: [f32; 2] = [128.0, 520.0];
 const MY_PANEL_HALF: [f32; 2] = [112.0, 84.0];
 const OPPONENT_PANEL_HALF: [f32; 2] = [150.0, 88.0];
 const OPPONENT_PANEL_Y: f32 = 122.0;
-const POT_CHIP_COLOR: Color = Color::rgb(0.45, 0.62, 0.90);
 
 #[derive(Default)]
 struct Outlines {
@@ -245,25 +244,25 @@ impl PanelMetrics {
 	}
 
 	fn chip_tile_size(&self) -> [f32; 2] {
-		if self.compact { [44.0, 34.0] } else { [56.0, 36.0] }
+		if self.compact { [44.0, 42.0] } else { [56.0, 44.0] }
 	}
 
 	fn chip_label_center(&self, tile: ChipTile) -> [f32; 2] {
 		let y = match (self.compact, tile) {
-			(false, ChipTile::Hand) => self.top() + 31.0,
-			(false, ChipTile::Pot) => self.top() + 85.0,
-			(true, ChipTile::Hand) => self.top() + 46.0,
-			(true, ChipTile::Pot) => self.top() + 100.0,
+			(false, ChipTile::Hand) => self.top() + 32.0,
+			(false, ChipTile::Pot) => self.top() + 93.0,
+			(true, ChipTile::Hand) => self.top() + 29.0,
+			(true, ChipTile::Pot) => self.top() + 84.0,
 		};
 		[self.chip_col_x(), y]
 	}
 
 	fn chip_tile_center(&self, tile: ChipTile) -> [f32; 2] {
 		let y = match (self.compact, tile) {
-			(false, ChipTile::Hand) => self.top() + 56.0,
-			(false, ChipTile::Pot) => self.top() + 110.0,
-			(true, ChipTile::Hand) => self.top() + 68.0,
-			(true, ChipTile::Pot) => self.top() + 122.0,
+			(false, ChipTile::Hand) => self.top() + 61.0,
+			(false, ChipTile::Pot) => self.top() + 122.0,
+			(true, ChipTile::Hand) => self.top() + 55.0,
+			(true, ChipTile::Pot) => self.top() + 110.0,
 		};
 		[self.chip_col_x(), y]
 	}
@@ -2191,7 +2190,7 @@ fn draw_chip_column(
 	let tile_size = [layout.sc(tile_size_base[0]), layout.sc(tile_size_base[1])];
 	let rows = [
 		(ChipTile::Hand, format!("Hand ({chips})"), chips, GOLD),
-		(ChipTile::Pot, format!("Pot ({hand_pot})"), hand_pot, POT_CHIP_COLOR),
+		(ChipTile::Pot, format!("Pot ({hand_pot})"), hand_pot, GOLD),
 	];
 	for (tile, label, count, color) in rows {
 		texts.push(SceneText::new(
@@ -2203,8 +2202,8 @@ fn draw_chip_column(
 		));
 		let center = layout.map(metrics.chip_tile_center(tile));
 		draw_panel_tile(shapes, center, tile_size, layout.sc(7.0));
-		let radius = layout.sc(tile_size_base[1] * 0.22);
-		let stack_center = [center[0], center[1] + tile_size[1] * 0.29];
+		let radius = layout.sc(tile_size_base[1] * 0.19);
+		let stack_center = [center[0], center[1] + radius * 1.5];
 		draw_chip_stack(shapes, stack_center, count, radius, 1.0, color);
 	}
 }
