@@ -64,6 +64,10 @@ The default data directory comes from `directories::ProjectDirs("com", "kesselsa
 
 ```powershell
 cargo test --workspace
+# Read-only style gate implementing rust-style-differences.md:
+cargo run -p xtask -- style-check
+# The gate's own fixture tests:
+cargo test -p xtask
 # Real-network checks (need internet access to the public n0 relays):
 cargo test -p kessel-net online_invite_join_works_over_n0_discovery -- --ignored --nocapture
 ```
@@ -123,6 +127,10 @@ Android is not built in this preview, but the design keeps it in mind:
 - Invite codes are long (about 180-260 characters) because they embed relay and LAN
   addresses; QR codes would be the natural phone-era replacement.
 - Bots use one heuristic difficulty.
-- `cargo fmt` is intentionally not used (see `rust-style-differences.md`). Clippy still
-  reports style-level suggestions (collapsible `if`s, `too_many_arguments` on draw helpers);
-  the code compiles without compiler warnings and all tests pass.
+- `cargo fmt` is intentionally not used (see `rust-style-differences.md`). The read-only
+  gate in `tools/xtask` (`cargo run -p xtask -- style-check`, built with `syn` spans)
+  enforces tabs, width >110, imports-before-`mod`, chain layout, signature layout,
+  multi-line condition parentheses and attribute rules; it is clean on itself and has 11
+  fixture tests. At the time of writing it reports **747 errors in the game crates**
+  (mostly the existing chain/long-line layout); that formatting pass has not been applied
+  yet. Clippy also still reports style-level suggestions.
