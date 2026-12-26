@@ -772,7 +772,8 @@ impl TableScreen {
 					&& !player.eliminated
 					|| (revealed_phase && card_face.is_some() && player.eliminated)
 				);
-				let face = card_face.as_ref().map(|hand| hand[index]);
+				let back = Card::new(family, CardKind::Number(1));
+				let face = card_face.map(|hand| hand[index]).or(Some(back));
 				let squash = if revealed_phase && card_face.is_some() { flip_squash } else { 1.0 };
 				draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, squash, ui_scale);
 			}

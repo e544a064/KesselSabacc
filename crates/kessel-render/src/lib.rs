@@ -60,6 +60,10 @@ pub enum Shape {
 	RoundRect { center: [f32; 2], half: [f32; 2], radius: f32, color: Color },
 	Ellipse { center: [f32; 2], radii: [f32; 2], color: Color },
 	Segment { from: [f32; 2], to: [f32; 2], thickness: f32, color: Color },
+	/// Convex polygon in clockwise screen order. `radius` dilates the polygon with rounded corners.
+	Polygon { points: [[f32; 2]; 6], count: u8, radius: f32, color: Color },
+	/// Circular segment of the disk kept below the horizontal line `top`.
+	CircleCap { center: [f32; 2], radius: f32, top: f32, color: Color },
 }
 
 impl Shape {
@@ -82,6 +86,18 @@ impl Shape {
 	pub fn segment(from: [f32; 2], to: [f32; 2], thickness: f32, color: Color) -> Shape {
 		Shape::Segment { from, to, thickness, color }
 	}
+
+	pub fn circle_cap(center: [f32; 2], radius: f32, top: f32, color: Color) -> Shape {
+		Shape::CircleCap { center, radius, top, color }
+	}
+
+	pub fn polygon(points: &[[f32; 2]], radius: f32, color: Color) -> Shape {
+		debug_assert!(points.len() >= 3 && points.len() <= 6);
+		let count = points.len().min(6);
+		let mut stored = [[0.0; 2]; 6];
+		stored[..count].copy_from_slice(&points[..count]);
+		Shape::Polygon { points: stored, count: count as u8, radius, color }
+	}
 }
 
 #[repr(C)]
@@ -91,13 +107,19 @@ struct Instance {
 	color: [f32; 4],
 	geom: [f32; 4],
 	points: [f32; 4],
+	poly_a: [f32; 4],
+	poly_b: [f32; 4],
+	poly_c: [f32; 4],
 }
 
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
 	0 => Float32x4,
 	1 => Float32x4,
 	2 => Float32x4,
 	3 => Float32x4,
+	4 => Float32x4,
+	5 => Float32x4,
+	6 => Float32x4,
 ];
 
 const INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -115,8 +137,11 @@ fn instance_of(shape: &Shape, feather: f32) -> Instance {
 	let color = match shape {
 		Shape::RoundRect { color, .. }
 		| Shape::Ellipse { color, .. }
-		| Shape::Segment { color, .. } => color.linear(),
+		| Shape::Segment { color, .. }
+		| Shape::Polygon { color, .. }
+		| Shape::CircleCap { color, .. } => color.linear(),
 	};
+	let empty = [0.0; 4];
 	match *shape {
 		Shape::RoundRect { center, half, radius, .. } => {
 			let radius = radius.clamp(0.0, half[0].min(half[1]));
@@ -130,6 +155,9 @@ fn instance_of(shape: &Shape, feather: f32) -> Instance {
 				color,
 				geom: [0.0, radius, 0.0, 0.0],
 				points: [center[0], center[1], half[0].max(0.0), half[1].max(0.0)],
+				poly_a: empty,
+				poly_b: empty,
+				poly_c: empty,
 			}
 		}
 		Shape::Ellipse { center, radii, .. } => {
@@ -145,6 +173,9 @@ fn instance_of(shape: &Shape, feather: f32) -> Instance {
 				color,
 				geom: [1.0, 0.0, 0.0, 0.0],
 				points: [center[0], center[1], rx.max(0.001), ry.max(0.001)],
+				poly_a: empty,
+				poly_b: empty,
+				poly_c: empty,
 			}
 		}
 		Shape::Segment { from, to, thickness, .. } => {
@@ -159,6 +190,51 @@ fn instance_of(shape: &Shape, feather: f32) -> Instance {
 				color,
 				geom: [2.0, half, 0.0, 0.0],
 				points: [from[0], from[1], to[0], to[1]],
+				poly_a: empty,
+				poly_b: empty,
+				poly_c: empty,
+			}
+		}
+		Shape::Polygon { points, count, radius, .. } => {
+			let count = usize::from(count).min(6).max(3);
+			let mut min_x = f32::INFINITY;
+			let mut min_y = f32::INFINITY;
+			let mut max_x = f32::NEG_INFINITY;
+			let mut max_y = f32::NEG_INFINITY;
+			for point in &points[..count] {
+				min_x = min_x.min(point[0]);
+				min_y = min_y.min(point[1]);
+				max_x = max_x.max(point[0]);
+				max_y = max_y.max(point[1]);
+			}
+			let grow = pad + radius;
+			Instance {
+				bounds: [min_x - grow, min_y - grow, max_x + grow, max_y + grow],
+				color,
+				geom: [3.0, radius, count as f32, 0.0],
+				points: empty,
+				poly_a: [points[0][0], points[0][1], points[1][0], points[1][1]],
+				poly_b: [points[2][0], points[2][1], points[3][0], points[3][1]],
+				poly_c: [points[4][0], points[4][1], points[5][0], points[5][1]],
+			}
+		}
+		Shape::CircleCap { center, radius, top, .. } => {
+			let radius = radius.max(0.0);
+			let bottom = center[1] + radius;
+			let min_y = top.min(bottom);
+			Instance {
+				bounds: [
+					center[0] - radius - pad,
+					min_y - pad,
+					center[0] + radius + pad,
+					bottom + pad,
+				],
+				color,
+				geom: [4.0, top, 0.0, 0.0],
+				points: [center[0], center[1], radius, 0.0],
+				poly_a: empty,
+				poly_b: empty,
+				poly_c: empty,
 			}
 		}
 	}
@@ -176,6 +252,9 @@ struct Instance {
 	@location(1) color: vec4<f32>,
 	@location(2) geom: vec4<f32>,
 	@location(3) points: vec4<f32>,
+	@location(4) poly_a: vec4<f32>,
+	@location(5) poly_b: vec4<f32>,
+	@location(6) poly_c: vec4<f32>,
 };
 
 struct VsOut {
@@ -184,6 +263,9 @@ struct VsOut {
 	@location(1) color: vec4<f32>,
 	@location(2) geom: vec4<f32>,
 	@location(3) points: vec4<f32>,
+	@location(4) poly_a: vec4<f32>,
+	@location(5) poly_b: vec4<f32>,
+	@location(6) poly_c: vec4<f32>,
 };
 
 @vertex
@@ -208,6 +290,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
 	out.color = inst.color;
 	out.geom = inst.geom;
 	out.points = inst.points;
+	out.poly_a = inst.poly_a;
+	out.poly_b = inst.poly_b;
+	out.poly_c = inst.poly_c;
 	return out;
 }
 
@@ -233,6 +318,28 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, half_thickness: f32) -> 
 	return length(pa - ba * h) - half_thickness;
 }
 
+fn sd_polygon(p: vec2<f32>, verts: array<vec2<f32>, 6>, count: i32) -> f32 {
+	var min_d2: f32 = 1.0e20;
+	var inside: bool = false;
+	for (var i = 0; i < count; i = i + 1) {
+		let a = verts[i];
+		let b = verts[(i + 1) % count];
+		let e = b - a;
+		let w = p - a;
+		let t = clamp(dot(w, e) / max(dot(e, e), 0.000001), 0.0, 1.0);
+		let q = w - e * t;
+		min_d2 = min(min_d2, dot(q, q));
+		if ((a.y > p.y) != (b.y > p.y)) {
+			let cross_x = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+			if (p.x < cross_x) {
+				inside = !inside;
+			}
+		}
+	}
+	let dist = sqrt(min_d2);
+	return select(dist, -dist, inside);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 	let kind = i32(in.geom.x + 0.5);
@@ -241,8 +348,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 		d = sd_round_rect(in.local, in.points.xy, in.points.zw, in.geom.y);
 	} else if (kind == 1) {
 		d = sd_ellipse(in.local, in.points.xy, in.points.zw);
-	} else {
+	} else if (kind == 2) {
 		d = sd_segment(in.local, in.points.xy, in.points.zw, in.geom.y);
+	} else if (kind == 3) {
+		let verts = array<vec2<f32>, 6>(
+			in.poly_a.xy,
+			in.poly_a.zw,
+			in.poly_b.xy,
+			in.poly_b.zw,
+			in.poly_c.xy,
+			in.poly_c.zw,
+		);
+		d = sd_polygon(in.local, verts, i32(in.geom.z + 0.5)) - in.geom.y;
+	} else {
+		let circle_d = length(in.local - in.points.xy) - in.points.z;
+		d = max(circle_d, in.geom.y - in.local.y);
 	}
 	let aa = max(fwidth(d), 0.0001);
 	let coverage = clamp(0.5 - d / aa, 0.0, 1.0);

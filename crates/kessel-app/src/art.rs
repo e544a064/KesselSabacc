@@ -19,18 +19,26 @@ pub const GOLD: Color = Color::rgb(0.90, 0.71, 0.34);
 pub const GOLD_SOFT: Color = Color::rgba(0.90, 0.71, 0.34, 0.55);
 pub const GOLD_DIM: Color = Color::rgb(0.45, 0.36, 0.20);
 pub const CREAM: Color = Color::rgb(0.94, 0.90, 0.80);
-pub const PAPER: Color = Color::rgb(0.92, 0.88, 0.79);
-pub const PAPER_SHADE: Color = Color::rgb(0.82, 0.77, 0.66);
 pub const INK: Color = Color::rgb(0.11, 0.10, 0.09);
-pub const SAND: Color = Color::rgb(0.93, 0.66, 0.24);
-pub const SAND_DARK: Color = Color::rgb(0.45, 0.29, 0.09);
 pub const BLOOD: Color = Color::rgb(0.80, 0.17, 0.20);
-pub const BLOOD_DARK: Color = Color::rgb(0.38, 0.06, 0.09);
-pub const CARD_BACK: Color = Color::rgb(0.065, 0.085, 0.155);
 pub const DANGER: Color = Color::rgb(0.95, 0.38, 0.32);
 pub const GOOD: Color = Color::rgb(0.46, 0.84, 0.58);
 pub const TEXT_DIM: Color = Color::rgb(0.62, 0.66, 0.74);
 pub const WHITE: Color = Color::rgb(0.96, 0.96, 0.96);
+
+const CARD_ASPECT: f32 = 0.6843;
+const CARD_TOP_RATIO: f32 = 0.411;
+const CARD_CORNER_HALF: f32 = 0.0882;
+const CARD_BORDER_HALF: f32 = 0.0510;
+const CARD_BODY_X: f32 = 0.839;
+const CARD_BODY_Y: f32 = 0.7863;
+const CARD_BODY_RADIUS_HALF: f32 = 0.102;
+const CARD_PAPER: Color = Color::rgb(0.855, 0.859, 0.827);
+const CARD_SAND: Color = Color::rgb(0.792, 0.600, 0.329);
+const CARD_BLOOD: Color = Color::rgb(0.596, 0.310, 0.235);
+const CARD_BACK_SAND: Color = Color::rgb(0.867, 0.616, 0.263);
+const CARD_BACK_BLOOD: Color = Color::rgb(0.576, 0.267, 0.200);
+const CARD_BACK_INK: Color = Color::rgb(0.129, 0.075, 0.063);
 
 pub fn c32(color: Color) -> Color32 {
 	Color32::from_rgba_unmultiplied(
@@ -39,20 +47,6 @@ pub fn c32(color: Color) -> Color32 {
 		(color.b.clamp(0.0, 1.0) * 255.0) as u8,
 		(color.a.clamp(0.0, 1.0) * 255.0) as u8,
 	)
-}
-
-pub fn family_color(family: Family) -> Color {
-	match family {
-		Family::Sand => SAND,
-		Family::Blood => BLOOD,
-	}
-}
-
-pub fn family_dark(family: Family) -> Color {
-	match family {
-		Family::Sand => SAND_DARK,
-		Family::Blood => BLOOD_DARK,
-	}
 }
 
 pub fn family_name(family: Family) -> &'static str {
@@ -117,59 +111,96 @@ pub fn paint_texts(painter: &Painter, texts: &[SceneText]) {
 
 // ---- cards -----------------------------------------------------------------------
 
-fn seg(out: &mut Vec<Shape>, a: [f32; 2], b: [f32; 2], thickness: f32, color: Color) {
-	out.push(Shape::segment(a, b, thickness, color));
-}
-
-/// Seven-segment numeral (1-9) drawn with capsule strokes.
-fn draw_numeral(
+fn push_digit_block(
 	out: &mut Vec<Shape>,
 	center: [f32; 2],
-	w: f32,
-	h: f32,
-	thickness: f32,
-	value: u8,
+	flip: f32,
+	gy: f32,
+	dx: f32,
+	dy: f32,
+	size: [f32; 2],
+	radius: f32,
 	color: Color,
 ) {
-	let x0 = center[0] - w * 0.5;
-	let x1 = center[0] + w * 0.5;
-	let y0 = center[1] - h * 0.5;
-	let ym = center[1];
-	let y1 = center[1] + h * 0.5;
-	let inset = thickness * 0.55;
-	// segment order: a b c d e f g
-	let active: [bool; 7] = match value {
-		1 => [false, true, true, false, false, false, false],
-		2 => [true, true, false, true, true, false, true],
-		3 => [true, true, true, true, false, false, true],
-		4 => [false, true, true, false, false, true, true],
-		5 => [true, false, true, true, false, true, true],
-		6 => [true, false, true, true, true, true, true],
-		7 => [true, true, true, false, false, false, false],
-		8 => [true, true, true, true, true, true, true],
-		9 => [true, true, true, true, false, true, true],
-		_ => [false; 7],
+	out.push(Shape::rect(
+		[center[0] + flip * dx, center[1] + flip * (gy + dy)],
+		size,
+		radius,
+		color,
+	));
+}
+
+fn draw_card_digit(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	card_w: f32,
+	card_h: f32,
+	value: u8,
+	color: Color,
+	flipped: bool,
+) {
+	let gw = card_w * 0.077;
+	let gh = card_h * 0.057;
+	let tv = card_w * 0.020;
+	let th = card_h * 0.0118;
+	let radius = card_w * 0.005;
+	let gap = card_w * 0.0115;
+	let flip = if flipped { -1.0 } else { 1.0 };
+	let gy = -card_h * 0.002;
+	let row = gh * 0.5 - th * 0.5;
+	let left_stem = -gw * 0.5 + tv * 0.5;
+	let right_stem = gw * 0.5 - tv * 0.5;
+	let mut block = |dx: f32, dy: f32, width: f32, height: f32| {
+		push_digit_block(
+			out,
+			center,
+			flip,
+			gy,
+			dx,
+			dy,
+			[width, height],
+			radius,
+			color,
+		);
 	};
-	if active[0] {
-		seg(out, [x0 + inset, y0], [x1 - inset, y0], thickness, color);
-	}
-	if active[1] {
-		seg(out, [x1, y0 + inset], [x1, ym - inset], thickness, color);
-	}
-	if active[2] {
-		seg(out, [x1, ym + inset], [x1, y1 - inset], thickness, color);
-	}
-	if active[3] {
-		seg(out, [x0 + inset, y1], [x1 - inset, y1], thickness, color);
-	}
-	if active[4] {
-		seg(out, [x0, ym + inset], [x0, y1 - inset], thickness, color);
-	}
-	if active[5] {
-		seg(out, [x0, y0 + inset], [x0, ym - inset], thickness, color);
-	}
-	if active[6] {
-		seg(out, [x0 + inset, ym], [x1 - inset, ym], thickness, color);
+	match value {
+		1 => {
+			block(0.0, 0.0, tv, gh);
+			block(-(gw - tv) * 0.25, -row, (gw + tv) * 0.5, th);
+			block(0.0, row, gw, th);
+		}
+		2 => {
+			block(0.0, -row, gw, th);
+			block(0.0, 0.0, gw, th);
+			block(0.0, row, gw, th);
+			block(right_stem, -row * 0.5, tv, row);
+		}
+		3 => {
+			block(0.0, -row, gw, th);
+			block(0.0, row, gw, th);
+			block(right_stem, 0.0, tv, gh);
+			let width = gw - tv - gap;
+			block(-gw * 0.5 + width * 0.5, 0.0, width, th);
+		}
+		4 => {
+			block(left_stem, -gh * 0.25, tv, gh * 0.5);
+			block(right_stem, 0.0, tv, gh);
+			block(0.0, 0.0, gw, th);
+		}
+		5 => {
+			block(0.0, -row, gw, th);
+			block(0.0, 0.0, gw, th);
+			block(0.0, row, gw, th);
+			block(right_stem, row * 0.5, tv, row);
+		}
+		6 => {
+			block(0.0, -row, gw, th);
+			block(0.0, 0.0, gw, th);
+			block(0.0, row, gw, th);
+			block(left_stem, row * 0.5, tv, row);
+			block(right_stem, row * 0.5, tv, row);
+		}
+		_ => {}
 	}
 }
 
@@ -186,114 +217,472 @@ pub fn draw_card(
 	squash: f32,
 	ui_scale: f32,
 ) {
+	let _ = (texts, ui_scale);
 	if alpha <= 0.01 || squash.abs() <= 0.02 {
 		return;
 	}
-	let w = size[0] * squash.abs();
 	let h = size[1];
+	let base_w = size[0].min(h * CARD_ASPECT);
+	let w = base_w * squash.abs();
+	if w <= 0.1 {
+		return;
+	}
 	let half = [w * 0.5, h * 0.5];
-	// Drop shadow.
-	out.push(Shape::rect([
-		center[0],
-		center[1] + h * 0.035,
-	], [w * 0.98, h * 0.98], w * 0.085, Color::rgba(0.0, 0.0, 0.0, 0.45 * alpha)));
-
+	let radius = half[1] * CARD_CORNER_HALF;
+	let top_x = half[0] * CARD_TOP_RATIO;
+	push_rounded_hex(
+		out,
+		[center[0], center[1] + h * 0.035],
+		[half[0] * 0.98, half[1] * 0.98],
+		radius,
+		top_x * 0.98,
+		Color::rgba(0.0, 0.0, 0.0, 0.45 * alpha),
+	);
 	let show_face = face_up && squash > 0.0 && face.is_some();
 	if !show_face {
-		// Face-down back. When the family is known (deck piles) the trim carries its colour.
-		let accent = face.map(|card| family_color(card.family)).unwrap_or(GOLD);
-		let base = if squash < 0.0 { CARD_BACK.mix(accent, 0.06) } else { CARD_BACK };
-		out.push(Shape::rect(center, [w, h], w * 0.09, accent.mix(INK, 0.55).with_alpha(alpha)));
-		out.push(Shape::rect(center, [w * 0.93, h * 0.95], w * 0.075, base.with_alpha(alpha)));
-		// Trim line: a slightly smaller dark card over an accent card.
-		out.push(Shape::rect(center, [w * 0.84, h * 0.88], w * 0.055, accent.with_alpha(0.8 * alpha)));
-		out.push(Shape::rect(center, [w * 0.80, h * 0.85], w * 0.045, base.with_alpha(alpha)));
-		// Center emblem.
-		let cx = center[0];
-		let cy = center[1];
-		out.push(Shape::ellipse([cx, cy], [w * 0.20, w * 0.20], accent.with_alpha(0.8 * alpha)));
-		out.push(Shape::ellipse([cx, cy], [w * 0.14, w * 0.14], base.with_alpha(alpha)));
-		out.push(Shape::ellipse([cx, cy], [w * 0.06, w * 0.06], accent.with_alpha(0.9 * alpha)));
-		for corner in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]] {
-			out.push(Shape::circle([
-				cx + corner[0] * w * 0.30,
-				cy + corner[1] * h * 0.36,
-			], (w * 0.028).max(1.0), accent.with_alpha(0.65 * alpha)));
-		}
+		let family = face.map(|card| card.family);
+		draw_card_back(out, center, w, h, half, radius, top_x, family, alpha);
 		return;
 	}
 	let card = face.expect("face checked above");
-	let accent = family_color(card.family);
-	let accent_dark = family_dark(card.family);
-	// Card body: accent edge with paper inset.
-	out.push(Shape::rect(center, [w, h], w * 0.09, accent_dark.with_alpha(alpha)));
-	out.push(Shape::rect(center, [w * 0.955, h * 0.965], w * 0.08, PAPER.with_alpha(alpha)));
-	// Header band.
-	let band_h = h * 0.19;
-	let band_center = [center[0], center[1] - half[1] + h * 0.10];
-	out.push(Shape::rect(band_center, [w * 0.88, band_h], w * 0.05, accent.with_alpha(alpha)));
-	texts.push(SceneText {
-		pos: [center[0], band_center[1]],
-		text: family_name(card.family).to_string(),
-		size: (h * 0.085).clamp(8.0, 16.0 * ui_scale),
-		color: c32(accent_dark.with_alpha(alpha)),
-		align: Align2::CENTER_CENTER,
-	});
-	// Central inset.
-	let inner_center = [center[0], center[1] + h * 0.055];
-	out.push(Shape::rect(inner_center, [
-		w * 0.72,
-		h * 0.56,
-	], w * 0.045, PAPER_SHADE.with_alpha(0.55 * alpha)));
-	let ink = INK.with_alpha(alpha);
-	let cy = center[1] + h * 0.03;
+	let (field_base, accent_base) = match card.family {
+		Family::Sand => (CARD_PAPER, CARD_SAND),
+		Family::Blood => (CARD_BLOOD, CARD_PAPER),
+	};
+	let field = field_base.with_alpha(alpha);
+	let accent = accent_base.with_alpha(alpha);
+	push_rounded_hex(out, center, half, radius, top_x, field);
+	if squash < 0.35 {
+		return;
+	}
+	let border = half[1] * CARD_BORDER_HALF;
+	let half_a = [
+		(half[0] - border).max(half[0] * 0.12),
+		(half[1] - border).max(0.0),
+	];
+	let radius_a = (radius - border).max(radius * 0.25);
+	let half_b = [half[0] * CARD_BODY_X, half[1] * CARD_BODY_Y];
+	let radius_b = half[1] * CARD_BODY_RADIUS_HALF;
+	let top_b = half_b[0] * CARD_TOP_RATIO;
+	push_rounded_hex(out, center, half_a, radius_a, top_x, accent);
+	push_rounded_hex(out, center, half_b, radius_b, top_b, field);
+	let inset = half[1] * 0.010;
+	let bottom_y_rel = half_b[1];
+	let card_left_at_bottom = rounded_hex_left_x(half, radius, top_x, bottom_y_rel);
+	let outer_top = [center[0] - half[0] + inset, center[1]];
+	let outer_bottom = [center[0] - card_left_at_bottom + inset, center[1] + bottom_y_rel];
+	let left_mask = [
+		outer_top,
+		[center[0], center[1]],
+		[center[0], center[1] + bottom_y_rel],
+		outer_bottom,
+	];
+	push_solid_polygon(out, &left_mask, field);
+	let right_mask = left_mask.map(|point| [
+		2.0 * center[0] - point[0],
+		2.0 * center[1] - point[1],
+	]);
+	push_solid_polygon(out, &right_mask, field);
+	let dx_a = (half_a[0] - radius_a - top_x).max(0.01);
+	let dy_a = (half_a[1] - radius_a).max(0.01);
+	let len_a = (dx_a * dx_a + dy_a * dy_a).sqrt();
+	let m = [dy_a / len_a, dx_a / len_a];
+	let q_a = -(half_a[0] - radius_a) * m[0] - radius_a;
+	let q_b = -(half_b[0] - radius_b) * m[0] - radius_b;
+	let thickness = (q_b - q_a).abs().max(1.0);
+	let q_mid = (q_a + q_b) * 0.5;
+	let point_at_y = |y_rel: f32| -> [f32; 2] {
+		let s = (y_rel - m[1] * q_mid) / m[0].max(0.0001);
+		[
+			center[0] + m[0] * q_mid - m[1] * s,
+			center[1] + m[1] * q_mid + m[0] * s,
+		]
+	};
+	let cap_pos = point_at_y(half[1] * 0.012);
+	let start_pos = point_at_y(-half[1] * 0.24);
+	out.push(Shape::segment(start_pos, cap_pos, thickness, accent));
+	let right_start = [
+		2.0 * center[0] - start_pos[0],
+		2.0 * center[1] - start_pos[1],
+	];
+	let right_cap = [
+		2.0 * center[0] - cap_pos[0],
+		2.0 * center[1] - cap_pos[1],
+	];
+	out.push(Shape::segment(right_start, right_cap, thickness, accent));
+	let top_band_y = center[1] - ((half[1] - border) + half_b[1]) * 0.5;
+	let bottom_band_y = 2.0 * center[1] - top_band_y;
+	draw_card_glyph(
+		out,
+		[center[0], top_band_y],
+		w,
+		h,
+		card,
+		field,
+		false,
+	);
+	draw_card_glyph(
+		out,
+		[center[0], bottom_band_y],
+		w,
+		h,
+		card,
+		field,
+		true,
+	);
+	draw_card_symbol(out, [center[0], center[1]], w, h, card, accent, field);
+}
+
+fn rounded_hex_left_x(half: [f32; 2], radius: f32, top_half: f32, y_rel: f32) -> f32 {
+	let y = y_rel.abs();
+	let inner_x = (half[0] - radius).max(0.0);
+	let inner_y = (half[1] - radius).max(0.0);
+	let side_dx = (inner_x - top_half).max(0.0);
+	let len = (side_dx * side_dx + inner_y * inner_y).sqrt().max(0.0001);
+	let arc_y = radius * side_dx / len;
+	if y <= arc_y {
+		(inner_x + (radius * radius - y * y).max(0.0).sqrt()).min(half[0])
+	} else if y >= inner_y {
+		let dy = y - inner_y;
+		top_half + (radius * radius - dy * dy).max(0.0).sqrt()
+	} else {
+		let side_x = inner_x - side_dx * (y / inner_y.max(0.0001));
+		side_x + radius * inner_y / len
+	}
+}
+
+fn push_rounded_hex(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	half: [f32; 2],
+	radius: f32,
+	top_half: f32,
+	color: Color,
+) {
+	let radius = radius.max(0.0).min(half[0].min(half[1]));
+	let inner_x = (half[0] - radius).max(0.0);
+	let inner_y = (half[1] - radius).max(0.0);
+	let top_half = top_half.min(half[0]);
+	let points = [
+		[center[0] - top_half, center[1] - inner_y],
+		[center[0] + top_half, center[1] - inner_y],
+		[center[0] + inner_x, center[1]],
+		[center[0] + top_half, center[1] + inner_y],
+		[center[0] - top_half, center[1] + inner_y],
+		[center[0] - inner_x, center[1]],
+	];
+	out.push(Shape::polygon(&points, radius, color));
+}
+
+fn push_solid_polygon(out: &mut Vec<Shape>, points: &[[f32; 2]], color: Color) {
+	out.push(Shape::polygon(points, 0.0, color));
+}
+
+fn push_diamond(out: &mut Vec<Shape>, center: [f32; 2], half: [f32; 2], radius: f32, color: Color) {
+	let points = [
+		[center[0], center[1] - half[1]],
+		[center[0] + half[0], center[1]],
+		[center[0], center[1] + half[1]],
+		[center[0] - half[0], center[1]],
+	];
+	out.push(Shape::polygon(&points, radius, color));
+}
+
+fn draw_card_glyph(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	w: f32,
+	h: f32,
+	card: Card,
+	color: Color,
+	flipped: bool,
+) {
 	match card.kind {
 		CardKind::Number(value) => {
-			let glyph_w = w * 0.34;
-			let glyph_h = h * 0.28;
-			draw_numeral(out, [center[0], cy], glyph_w, glyph_h, (w * 0.062).max(2.0), value, ink);
+			draw_card_digit(out, center, w, h, value, color, flipped);
 		}
 		CardKind::Imposter => {
-			let dw = w * 0.24;
-			let dh = h * 0.19;
-			let c = [center[0], cy];
-			let corners = [[c[0], c[1] - dh], [c[0] + dw, c[1]], [c[0], c[1] + dh], [c[0] - dw, c[1]]];
-			for i in 0..4 {
-				seg(out, corners[i], corners[(i + 1) % 4], (w * 0.04).max(1.5), ink);
+			let direction = if flipped { -1.0 } else { 1.0 };
+			let bars = [
+				(0.059, 0.016, -0.019),
+				(0.030, 0.001, 0.0),
+				(0.057, -0.0115, 0.019),
+			];
+			let bar_h = (h * 0.0108).max(0.6);
+			for (width, dx, dy) in bars {
+				let bar_center = [
+					center[0] + direction * dx * w,
+					center[1] + direction * dy * h,
+				];
+				out.push(Shape::rect(
+					bar_center,
+					[width * w, bar_h],
+					w * 0.0025,
+					color,
+				));
 			}
-			// Masked face: two eyes.
-			out.push(Shape::circle([c[0] - dw * 0.34, c[1] - dh * 0.08], w * 0.035, ink));
-			out.push(Shape::circle([c[0] + dw * 0.34, c[1] - dh * 0.08], w * 0.035, ink));
-			seg(out, [
-				c[0] - dw * 0.30,
-				c[1] + dh * 0.36,
-			], [c[0] + dw * 0.30, c[1] + dh * 0.36], (w * 0.028).max(1.2), ink);
 		}
 		CardKind::Sylop => {
-			let c = [center[0], cy];
-			let outer = w * 0.15;
-			out.push(Shape::circle(c, outer, ink));
-			out.push(Shape::circle(c, outer * 0.68, PAPER_SHADE.with_alpha(0.85 * alpha)));
-			out.push(Shape::circle(c, outer * 0.30, ink));
-			// Orbiting dots, like a little system.
-			out.push(Shape::circle([c[0] - outer * 1.45, c[1] - outer * 0.25], w * 0.026, ink));
-			out.push(Shape::circle([c[0] + outer * 1.45, c[1] + outer * 0.25], w * 0.026, ink));
+			out.push(Shape::circle(center, w * 0.034, color));
 		}
 	}
-	if !matches!(card.kind, CardKind::Number(_)) {
-		let label = match card.kind {
-			CardKind::Imposter => "IMPOSTER",
-			CardKind::Sylop => "SYLOP",
-			CardKind::Number(_) => "",
-		};
-		texts.push(SceneText {
-			pos: [center[0], center[1] + h * 0.365],
-			text: label.to_string(),
-			size: (h * 0.058).clamp(7.0, 11.0 * ui_scale),
-			color: c32(accent_dark.with_alpha(alpha)),
-			align: Align2::CENTER_CENTER,
-		});
+}
+
+fn push_total_diamond(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	total_half: [f32; 2],
+	radius: f32,
+	color: Color,
+) {
+	let inner = [
+		(total_half[0] - radius).max(0.0),
+		(total_half[1] - radius).max(0.0),
+	];
+	push_diamond(out, center, inner, radius, color);
+}
+
+fn draw_card_symbol(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	w: f32,
+	h: f32,
+	card: Card,
+	accent: Color,
+	cut: Color,
+) {
+	let cx = center[0];
+	let cy = center[1];
+	match card.kind {
+		CardKind::Number(1) => {
+			let outer = [
+				[cx, cy - h * 0.1965],
+				[cx + w * 0.1885, cy + h * 0.05],
+				[cx, cy + h * 0.157],
+				[cx - w * 0.1885, cy + h * 0.05],
+			];
+			push_solid_polygon(out, &outer, accent);
+			let inner = [
+				[cx, cy - h * 0.06],
+				[cx + w * 0.066, cy + h * 0.025],
+				[cx, cy + h * 0.075],
+				[cx - w * 0.066, cy + h * 0.025],
+			];
+			push_solid_polygon(out, &inner, cut);
+		}
+		CardKind::Number(2) => {
+			let top = w * 0.255;
+			let bottom = w * 0.13;
+			out.push(Shape::rect(
+				[cx, cy - h * 0.095],
+				[top, top],
+				w * 0.005,
+				accent,
+			));
+			out.push(Shape::rect(
+				[cx, cy + h * 0.093],
+				[bottom, bottom],
+				w * 0.005,
+				accent,
+			));
+		}
+		CardKind::Number(3) => {
+			let top = [
+				[cx, cy - h * 0.152],
+				[cx + w * 0.143, cy - h * 0.045],
+				[cx - w * 0.143, cy - h * 0.045],
+			];
+			push_solid_polygon(out, &top, accent);
+			let bottom = [
+				[cx - w * 0.206, cy - h * 0.028],
+				[cx, cy + h * 0.012],
+				[cx + w * 0.206, cy - h * 0.028],
+				[cx + w * 0.06, cy + h * 0.118],
+				[cx - w * 0.06, cy + h * 0.118],
+			];
+			push_solid_polygon(out, &bottom, accent);
+		}
+		CardKind::Number(4) => {
+			let outer = [
+				[cx, cy - h * 0.157],
+				[cx + w * 0.2285, cy],
+				[cx, cy + h * 0.16],
+				[cx - w * 0.2285, cy],
+			];
+			push_solid_polygon(out, &outer, accent);
+			let side = w * 0.158;
+			out.push(Shape::rect([cx, cy], [side, side], 0.0, cut));
+		}
+		CardKind::Number(5) => {
+			let hex = [
+				[cx - w * 0.113, cy - h * 0.129],
+				[cx + w * 0.113, cy - h * 0.129],
+				[cx + w * 0.217, cy],
+				[cx + w * 0.113, cy + h * 0.129],
+				[cx - w * 0.113, cy + h * 0.129],
+				[cx - w * 0.217, cy],
+			];
+			push_solid_polygon(out, &hex, accent);
+			let hole = [
+				[cx + w * 0.045, cy - h * 0.123],
+				[cx + w * 0.074, cy],
+				[cx - w * 0.035, cy + h * 0.123],
+				[cx - w * 0.068, cy],
+			];
+			push_solid_polygon(out, &hole, cut);
+		}
+		CardKind::Number(6) => {
+			let split = cy + h * 0.0324;
+			out.push(Shape::ellipse(
+				[cx, cy],
+				[w * 0.1835, h * 0.1392],
+				accent,
+			));
+			out.push(Shape::rect(
+				[cx, split + h * 0.06],
+				[w * 0.41, h * 0.12],
+				0.0,
+				cut,
+			));
+			out.push(Shape::circle_cap(
+				[cx, cy + h * 0.0294],
+				h * 0.1098,
+				cy + h * 0.0843,
+				accent,
+			));
+		}
+		CardKind::Number(_) => {}
+		CardKind::Imposter => {
+			let side_center_y = cy;
+			let side_x = w * 0.16;
+			let side_half = [w * 0.116, h * 0.082];
+			let side_radius = w * 0.016;
+			for direction in [-1.0f32, 1.0] {
+				let side_center = [cx + direction * side_x, side_center_y];
+				push_total_diamond(out, side_center, side_half, side_radius, accent);
+			}
+			let left_center = [cx - side_x, side_center_y];
+			out.push(Shape::rect(
+				[left_center[0] + w * 0.022, left_center[1]],
+				[w * 0.105, w * 0.105],
+				w * 0.008,
+				cut,
+			));
+			let right_center = [cx + side_x, side_center_y];
+			let right_cut = [
+				[right_center[0] - w * 0.052, right_center[1]],
+				[right_center[0] + w * 0.052, right_center[1] - w * 0.05],
+				[right_center[0] + w * 0.052, right_center[1] + w * 0.05],
+			];
+			push_solid_polygon(out, &right_cut, cut);
+			let center_y = cy - h * 0.022;
+			let center_half = [w * 0.165, h * 0.122];
+			let center_radius = w * 0.022;
+			let gap = w * 0.028;
+			push_total_diamond(
+				out,
+				[cx, center_y],
+				[center_half[0] + gap, center_half[1] + gap],
+				center_radius,
+				cut,
+			);
+			push_total_diamond(out, [cx, center_y], center_half, center_radius, accent);
+			let kite = [
+				[cx, center_y - h * 0.09],
+				[cx + w * 0.07, center_y + h * 0.005],
+				[cx, center_y + h * 0.075],
+				[cx - w * 0.07, center_y + h * 0.005],
+			];
+			push_solid_polygon(out, &kite, cut);
+			let inner = [
+				[cx, center_y - h * 0.04],
+				[cx + w * 0.03, center_y + h * 0.005],
+				[cx, center_y + h * 0.04],
+				[cx - w * 0.03, center_y + h * 0.005],
+			];
+			push_solid_polygon(out, &inner, accent);
+		}
+		CardKind::Sylop => {
+			let ring = w * 0.263;
+			out.push(Shape::circle(center, ring, accent));
+			out.push(Shape::circle(center, ring * 0.94, cut));
+			out.push(Shape::circle(center, ring * 0.75, accent));
+			out.push(Shape::circle(center, ring * 0.656, cut));
+			out.push(Shape::circle(center, ring * 0.568, accent));
+			let kite_outer = [
+				[cx, cy - h * 0.1863],
+				[cx + w * 0.0782, cy],
+				[cx, cy + h * 0.1863],
+				[cx - w * 0.0782, cy],
+			];
+			push_solid_polygon(out, &kite_outer, cut);
+			let kite_inner = [
+				[cx, cy - h * 0.1765],
+				[cx + w * 0.0662, cy],
+				[cx, cy + h * 0.1765],
+				[cx - w * 0.0662, cy],
+			];
+			push_solid_polygon(out, &kite_inner, accent);
+			out.push(Shape::segment(
+				[cx - w * 0.17, cy],
+				[cx + w * 0.17, cy],
+				(w * 0.019).max(1.0),
+				cut,
+			));
+		}
 	}
+}
+
+fn draw_card_back(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	w: f32,
+	h: f32,
+	half: [f32; 2],
+	radius: f32,
+	top_x: f32,
+	family: Option<Family>,
+	alpha: f32,
+) {
+	let back = match family {
+		Some(Family::Blood) => CARD_BACK_BLOOD,
+		_ => CARD_BACK_SAND,
+	};
+	let accent = back.with_alpha(alpha);
+	let ink = CARD_BACK_INK.with_alpha(alpha);
+	push_rounded_hex(out, center, half, radius, top_x, ink);
+	let margin = half[1] * 0.0395;
+	let inner_half = [(half[0] - margin).max(1.0), (half[1] - margin).max(1.0)];
+	let inner_radius = (radius - margin).max(half[1] * 0.02);
+	push_rounded_hex(out, center, inner_half, inner_radius, top_x, accent);
+	out.push(Shape::rect(center, [inner_half[0] * 2.0, h * 0.0432], 0.0, ink));
+	let inner_x = w * 0.1724;
+	let outer_x = w * 0.2608;
+	let inner_y = h * 0.326;
+	let outer_y = h * 0.262;
+	for direction in [-1.0f32, 1.0] {
+		let bar = [
+			[center[0] + direction * inner_x, center[1] - inner_y],
+			[center[0] + direction * outer_x, center[1] - outer_y],
+			[center[0] + direction * outer_x, center[1] + outer_y],
+			[center[0] + direction * inner_x, center[1] + inner_y],
+		];
+		out.push(Shape::polygon(&bar, 0.0, ink));
+	}
+	let slot_w = w * 0.0603;
+	let slot_h = h * 0.262;
+	out.push(Shape::rect(
+		[center[0], center[1] - half[1] + slot_h * 0.5],
+		[slot_w, slot_h],
+		0.0,
+		ink,
+	));
+	out.push(Shape::rect(
+		[center[0], center[1] + half[1] - slot_h * 0.5],
+		[slot_w, slot_h],
+		0.0,
+		ink,
+	));
 }
 
 // ---- chips -----------------------------------------------------------------------
