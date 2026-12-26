@@ -31,15 +31,21 @@ use crate::session::TableSession;
 const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
 const HOVER_SECONDS: f32 = 0.2;
+const CHIP_FLIGHT_SECONDS: f32 = 0.2;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
 const HAND_CARD_BASE_SIZE: [f32; 2] = [112.0, 156.0];
 const HAND_OUTSIDE_OFFSET: f32 = 124.0;
 const HAND_HIT_HALF: [f32; 2] = [58.0, 80.0];
-const OPPONENT_CARD_BASE_SIZE: [f32; 2] = [46.0, 64.0];
-const OPPONENT_CARD_INSIDE_OFFSET: f32 = 27.0;
-const OPPONENT_CARD_OUTSIDE_OFFSET: f32 = 81.0;
-const OPPONENT_CARD_Y_OFFSET: f32 = 12.0;
+const OPPONENT_CARD_BASE_SIZE: [f32; 2] = [42.0, 58.0];
+const OPPONENT_CARD_INSIDE_OFFSET: f32 = 23.0;
+const OPPONENT_CARD_OUTSIDE_OFFSET: f32 = 69.0;
+const OPPONENT_CARD_Y_OFFSET: f32 = 0.0;
+const MY_PANEL_CENTER: [f32; 2] = [128.0, 520.0];
+const MY_PANEL_HALF: [f32; 2] = [112.0, 84.0];
+const OPPONENT_PANEL_HALF: [f32; 2] = [150.0, 88.0];
+const OPPONENT_PANEL_Y: f32 = 122.0;
+const POT_CHIP_COLOR: Color = Color::rgb(0.45, 0.62, 0.90);
 
 #[derive(Default)]
 struct Outlines {
@@ -148,8 +154,39 @@ struct CardFlight {
 	to_face_up: bool,
 	fade_out: bool,
 	arc: f32,
+	delay: f32,
 	outline: FlightOutline,
 	started: Instant,
+}
+
+impl CardFlight {
+	fn progress(&self, now: Instant) -> f32 {
+		let elapsed = now.duration_since(self.started).as_secs_f32() - self.delay;
+		if elapsed <= 0.0 {
+			0.0
+		} else {
+			(elapsed / outline::OUTLINE_SECONDS).clamp(0.0, 1.0)
+		}
+	}
+}
+
+struct ChipFlight {
+	seat: PlayerId,
+	started: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum ChipTile {
+	Hand,
+	Pot,
+}
+
+#[derive(Clone, Copy)]
+enum TokenSlot {
+	Empty,
+	Active(ShiftToken),
+	Used(ShiftToken),
+	Hidden,
 }
 
 struct OpponentDiscardWatch {
@@ -157,6 +194,99 @@ struct OpponentDiscardWatch {
 	family: Family,
 	source: PileSource,
 	drawn: Option<Card>,
+}
+
+#[derive(Clone, Copy)]
+struct PanelMetrics {
+	center: [f32; 2],
+	half: [f32; 2],
+	compact: bool,
+}
+
+impl PanelMetrics {
+	fn from_seat(layout: &Layout, seat: PlayerId) -> Option<PanelMetrics> {
+		if seat == layout.you {
+			Some(PanelMetrics {
+				center: MY_PANEL_CENTER,
+				half: MY_PANEL_HALF,
+				compact: false,
+			})
+		} else {
+			layout
+			. opponents
+			. iter()
+			. find(|slot| slot.player == seat)
+			. map(|slot| PanelMetrics { center: slot.center, half: slot.half, compact: true })
+		}
+	}
+
+	fn left(&self) -> f32 {
+		self.center[0] - self.half[0]
+	}
+
+	fn right(&self) -> f32 {
+		self.center[0] + self.half[0]
+	}
+
+	fn top(&self) -> f32 {
+		self.center[1] - self.half[1]
+	}
+
+	fn bottom(&self) -> f32 {
+		self.center[1] + self.half[1]
+	}
+
+	fn title_center(&self) -> [f32; 2] {
+		[self.center[0], self.top() + 14.0]
+	}
+
+	fn chip_col_x(&self) -> f32 {
+		self.left() + if self.compact { 30.0 } else { 36.0 }
+	}
+
+	fn chip_tile_size(&self) -> [f32; 2] {
+		if self.compact { [44.0, 34.0] } else { [56.0, 36.0] }
+	}
+
+	fn chip_label_center(&self, tile: ChipTile) -> [f32; 2] {
+		let y = match (self.compact, tile) {
+			(false, ChipTile::Hand) => self.top() + 31.0,
+			(false, ChipTile::Pot) => self.top() + 85.0,
+			(true, ChipTile::Hand) => self.top() + 46.0,
+			(true, ChipTile::Pot) => self.top() + 100.0,
+		};
+		[self.chip_col_x(), y]
+	}
+
+	fn chip_tile_center(&self, tile: ChipTile) -> [f32; 2] {
+		let y = match (self.compact, tile) {
+			(false, ChipTile::Hand) => self.top() + 56.0,
+			(false, ChipTile::Pot) => self.top() + 110.0,
+			(true, ChipTile::Hand) => self.top() + 68.0,
+			(true, ChipTile::Pot) => self.top() + 122.0,
+		};
+		[self.chip_col_x(), y]
+	}
+
+	fn token_col_x(&self) -> f32 {
+		self.right() - if self.compact { 30.0 } else { 74.0 }
+	}
+
+	fn token_slot_size(&self) -> [f32; 2] {
+		if self.compact { [46.0, 34.0] } else { [132.0, 32.0] }
+	}
+
+	fn token_slot_center(&self, index: usize) -> [f32; 2] {
+		let start = self.top() + if self.compact { 48.0 } else { 46.0 };
+		[self.token_col_x(), start + index as f32 * 40.0]
+	}
+
+	fn footer_center(&self) -> [f32; 2] {
+		[
+			self.center[0],
+			self.bottom() - if self.compact { 12.0 } else { 14.0 },
+		]
+	}
 }
 
 #[derive(Default)]
@@ -180,6 +310,8 @@ pub struct TableScreen {
 	discard_arrival: Option<Instant>,
 	pending_discard: Option<PendingDiscard>,
 	card_flights: Vec<CardFlight>,
+	chip_flights: Vec<ChipFlight>,
+	last_chip_state: Option<[(u8, u8); 4]>,
 	opponent_discard_watch: Option<OpponentDiscardWatch>,
 }
 
@@ -200,6 +332,8 @@ impl TableScreen {
 			discard_arrival: None,
 			pending_discard: None,
 			card_flights: Vec::new(),
+			chip_flights: Vec::new(),
+			last_chip_state: None,
 			opponent_discard_watch: None,
 		}
 	}
@@ -220,7 +354,8 @@ impl TableScreen {
 		let now = Instant::now();
 		let view = self.session.view.clone();
 		let seats = self.session.seats.clone();
-		self.advance_opponent_discards(now, &view);
+		let paid = self.advance_chip_flights(now, &view);
+		self.advance_opponent_discards(now, &view, &paid);
 		let page = viewport[0].max(1.0);
 		let page_h = viewport[1].max(1.0);
 		if page < 520.0 || (page < 780.0 && page_h > page) {
@@ -261,6 +396,11 @@ impl TableScreen {
 							to_face_up: true,
 							fade_out: false,
 							arc: 22.0,
+							delay: if paid[usize::from(view.you)] {
+								CHIP_FLIGHT_SECONDS
+							} else {
+								0.0
+							},
 							outline: FlightOutline::DiscardDrawn,
 							started: now,
 						});
@@ -291,6 +431,7 @@ impl TableScreen {
 							to_face_up: true,
 							fade_out: true,
 							arc: 18.0,
+							delay: 0.0,
 							outline: FlightOutline::DiscardDrawn,
 							started: now,
 						});
@@ -304,6 +445,7 @@ impl TableScreen {
 							to_face_up: true,
 							fade_out: true,
 							arc: 18.0,
+							delay: 0.0,
 							outline: FlightOutline::DiscardOld(pending.family),
 							started: now,
 						});
@@ -315,6 +457,7 @@ impl TableScreen {
 							to_face_up: true,
 							fade_out: false,
 							arc: 4.0,
+							delay: 0.0,
 							outline: FlightOutline::DiscardOld(pending.family),
 							started: now,
 						});
@@ -324,13 +467,19 @@ impl TableScreen {
 		}
 		self
 		. card_flights
-		. retain(|flight| flight_progress(flight.started, now) < 1.0);
-		let arrival_done = (
-			self
-			. discard_arrival
-			. map(|started| flight_progress(started, now) >= 1.0)
-			. unwrap_or(true)
-		);
+		. retain(|flight| flight.progress(now) < 1.0);
+		let arrival_done = match &view.phase {
+			ViewPhase::Discard { family, .. } => {
+				let arriving = (
+					self
+					. card_flights
+					. iter()
+					. any(|flight| flight.to == CardSlot::HandOutside(*family))
+				);
+				!arriving
+			}
+			_ => true,
+		};
 		let discard_ready = discard_active && arrival_done && self.pending_discard.is_none();
 		let hover_allowed = connected && !overlays_open && !ctx.egui_wants_pointer_input();
 		let pointer = ctx.input(|input| input.pointer.hover_pos());
@@ -482,40 +631,28 @@ impl TableScreen {
 			let seat_index = usize::from(slot.player);
 			let is_active = view.active == Some(slot.player);
 			let active = self.outlines.seat(seat_index);
-			let panel_center = layout.map(slot.center);
-			let panel_half = [layout.sc(slot.half[0]), layout.sc(slot.half[1])];
-			outline::draw(
-				shapes,
-				panel_center,
-				[panel_half[0] * 2.0, panel_half[1] * 2.0],
-				layout.sc(16.0),
-				active,
-				pulse,
-				layout.s,
-			);
-			shapes.push(Shape::rect(panel_center, [
-				panel_half[0] * 2.0,
-				panel_half[1] * 2.0,
-			], layout.sc(16.0), PANEL.with_alpha(if player.eliminated { 0.45 } else { 0.9 })));
-			if active > 0.001 {
-				shapes.push(Shape::rect(panel_center, [
-					panel_half[0] * 2.0 - layout.sc(4.0),
-					panel_half[1] * 2.0 - layout.sc(4.0),
-				], layout.sc(14.0), PANEL.with_alpha(0.92 * active)));
-			}
-			// Subtle family ribbons under the name.
-			shapes.push(Shape::rect(
-				[panel_center[0] - panel_half[0] + layout.sc(34.0), panel_center[1] + layout.sc(4.0)],
-				[layout.sc(4.0), panel_half[1] * 2.0 - layout.sc(18.0)],
-				layout.sc(2.0),
-				GOLD.with_alpha(0.20),
-			));
-
+			let metrics = PanelMetrics::from_seat(layout, slot.player).expect("opponent panel");
+			let panel_center = layout.map(metrics.center);
+			draw_panel_shell(shapes, layout, metrics, active, pulse, player.eliminated);
 			let name_color = if player.eliminated { TEXT_DIM } else { CREAM };
-			texts.push(SceneText::new([
-				panel_center[0],
-				panel_center[1] - panel_half[1] + layout.sc(17.0),
-			], name.clone(), layout.font(15.0), name_color, Align2::CENTER_CENTER));
+			texts.push(SceneText::new(
+				layout.map(metrics.title_center()),
+				name.clone(),
+				layout.font(13.5),
+				name_color,
+				Align2::CENTER_CENTER,
+			));
+			draw_chip_column(shapes, texts, layout, metrics, player.chips, player.hand_pot);
+			let mut token_slots = [TokenSlot::Empty; 3];
+			for (index, token) in player.played_tokens.iter().take(3).enumerate() {
+				token_slots[index] = TokenSlot::Used(*token);
+			}
+			let played_count = player.played_tokens.len().min(3);
+			let hidden = usize::from(player.tokens_left).min(3usize.saturating_sub(played_count));
+			for index in played_count..(played_count + hidden) {
+				token_slots[index] = TokenSlot::Hidden;
+			}
+			draw_token_column(shapes, texts, layout, metrics, token_slots);
 
 			// Cards: small, face down until the reveal.
 			let card_size = opponent_card_size(layout);
@@ -566,36 +703,6 @@ impl TableScreen {
 				}
 			}
 
-			// Chips / hand pot.
-			let chip_c = [
-				panel_center[0] - layout.sc(58.0),
-				panel_center[1] + panel_half[1] - layout.sc(34.0),
-			];
-			draw_chip_stack(shapes, chip_c, player.chips, layout.sc(8.0), 1.0, GOLD);
-			texts.push(SceneText::new(
-				[panel_center[0] - layout.sc(42.0), panel_center[1] + panel_half[1] - layout.sc(34.0)],
-				format!("{} chips", player.chips),
-				layout.font(12.0),
-				CREAM,
-				Align2::LEFT_CENTER,
-			));
-			let pot_c = [
-				panel_center[0] + layout.sc(24.0),
-				panel_center[1] + panel_half[1] - layout.sc(34.0),
-			];
-			draw_chip_stack(shapes, pot_c, player.hand_pot, layout.sc(8.0), 1.0, Color::rgb(
-				0.45,
-				0.62,
-				0.90,
-			));
-			texts.push(SceneText::new(
-				[panel_center[0] + layout.sc(40.0), panel_center[1] + panel_half[1] - layout.sc(34.0)],
-				format!("pot {}", player.hand_pot),
-				layout.font(12.0),
-				CREAM,
-				Align2::LEFT_CENTER,
-			));
-
 			// Tags: turn, stand, immune, embargo, offline, out.
 			let mut tags: Vec<String> = Vec::new();
 			if player.eliminated {
@@ -613,10 +720,10 @@ impl TableScreen {
 				if player.in_stand {
 					tags.push("STAND".to_string());
 				}
-				if view.effects.immune.get(usize::from(slot.player)).copied().unwrap_or(false) {
+				if view.effects.immune.get(seat_index).copied().unwrap_or(false) {
 					tags.push("IMMUNE".to_string());
 				}
-				if view.effects.embargoed.get(usize::from(slot.player)).copied().unwrap_or(false) {
+				if view.effects.embargoed.get(seat_index).copied().unwrap_or(false) {
 					tags.push("EMBARGO".to_string());
 				}
 				if (
@@ -635,31 +742,13 @@ impl TableScreen {
 			} else {
 				TEXT_DIM.mix(GOLD, active)
 			};
-			texts.push(SceneText::new([
-				panel_center[0],
-				panel_center[1] + panel_half[1] - layout.sc(13.0),
-			], tag_text, layout.font(11.0), tag_color, Align2::CENTER_CENTER));
-
-			// Played tokens as tiny badges above the panel's right half? Put them inside below the cards.
-			let played = &player.played_tokens;
-			if !played.is_empty() {
-				let badge_radius = layout.sc(8.5);
-				let width = layout.sc(18.0) * played.len() as f32;
-				let start_x = panel_center[0] - width * 0.5 + badge_radius;
-				let y = panel_center[1] + layout.sc(33.0);
-				for (index, token) in played.iter().enumerate() {
-					let c = [start_x + index as f32 * layout.sc(18.0), y];
-					draw_token_badge(
-						shapes,
-						texts,
-						c,
-						badge_radius,
-						*token,
-						0.95,
-						layout.font(8.0).max(6.0),
-					);
-				}
-			}
+			texts.push(SceneText::new(
+				layout.map(metrics.footer_center()),
+				tag_text,
+				layout.font(9.5),
+				tag_color,
+				Align2::CENTER_CENTER,
+			));
 		}
 
 		// Center piles.
@@ -750,103 +839,53 @@ impl TableScreen {
 		// My seat panel.
 		let my_seat = usize::from(view.you);
 		let me = &view.players[my_seat];
-		let my_panel_center = layout.map([128.0, 520.0]);
-		let my_panel_half = [layout.sc(112.0), layout.sc(84.0)];
 		let my_active = self.outlines.seat(my_seat);
-		outline::draw(
-			shapes,
-			my_panel_center,
-			[my_panel_half[0] * 2.0, my_panel_half[1] * 2.0],
-			layout.sc(16.0),
-			my_active,
-			pulse,
-			layout.s,
-		);
-		shapes.push(Shape::rect(my_panel_center, [
-			my_panel_half[0] * 2.0,
-			my_panel_half[1] * 2.0,
-		], layout.sc(16.0), PANEL.with_alpha(0.92)));
-		if my_active > 0.001 {
-			shapes.push(Shape::rect(my_panel_center, [
-				my_panel_half[0] * 2.0 - layout.sc(4.0),
-				my_panel_half[1] * 2.0 - layout.sc(4.0),
-			], layout.sc(14.0), PANEL.with_alpha(0.95 * my_active)));
+		let my_metrics = PanelMetrics::from_seat(layout, view.you).expect("my panel");
+		draw_panel_shell(shapes, layout, my_metrics, my_active, pulse, false);
+		texts.push(SceneText::new(
+			layout.map(my_metrics.title_center()),
+			"You",
+			layout.font(15.0),
+			CREAM,
+			Align2::CENTER_CENTER,
+		));
+		draw_chip_column(shapes, texts, layout, my_metrics, me.chips, me.hand_pot);
+		let mut my_token_slots = [TokenSlot::Empty; 3];
+		let mut slot_index = 0usize;
+		for token in &view.your_tokens {
+			if slot_index < 3 {
+				my_token_slots[slot_index] = TokenSlot::Active(*token);
+				slot_index += 1;
+			}
 		}
-		let my_name = (
-			seats
-			. get(usize::from(view.you))
-			. map(|info| info.name.clone())
-			. unwrap_or_else(|| "You".to_string())
-		);
-		texts.push(SceneText::new([
-			my_panel_center[0],
-			my_panel_center[1] - my_panel_half[1] + layout.sc(17.0),
-		], format!("{my_name} (you)"), layout.font(15.0), CREAM, Align2::CENTER_CENTER));
-		let chip_c = [my_panel_center[0] - layout.sc(80.0), my_panel_center[1] - layout.sc(22.0)];
-		draw_chip_stack(shapes, chip_c, me.chips, layout.sc(10.0), 1.0, GOLD);
-		texts.push(SceneText::new([
-			my_panel_center[0] - layout.sc(60.0),
-			my_panel_center[1] - layout.sc(24.0),
-		], format!("{} chips", me.chips), layout.font(13.0), CREAM, Align2::LEFT_CENTER));
-		let pot_c = [my_panel_center[0] - layout.sc(80.0), my_panel_center[1] + layout.sc(8.0)];
-		draw_chip_stack(shapes, pot_c, me.hand_pot, layout.sc(10.0), 1.0, Color::rgb(0.45, 0.62, 0.90));
-		texts.push(SceneText::new([
-			my_panel_center[0] - layout.sc(60.0),
-			my_panel_center[1] + layout.sc(6.0),
-		], format!("hand pot {}", me.hand_pot), layout.font(13.0), CREAM, Align2::LEFT_CENTER));
-
+		for token in &me.played_tokens {
+			if slot_index < 3 {
+				my_token_slots[slot_index] = TokenSlot::Used(*token);
+				slot_index += 1;
+			}
+		}
+		draw_token_column(shapes, texts, layout, my_metrics, my_token_slots);
 		let mut my_tags: Vec<String> = Vec::new();
 		if me.in_stand {
 			my_tags.push("STAND".to_string());
 		}
-		if view.effects.immune.get(usize::from(view.you)).copied().unwrap_or(false) {
+		if view.effects.immune.get(my_seat).copied().unwrap_or(false) {
 			my_tags.push("IMMUNE".to_string());
 		}
-		if view.effects.embargoed.get(usize::from(view.you)).copied().unwrap_or(false) {
+		if view.effects.embargoed.get(my_seat).copied().unwrap_or(false) {
 			my_tags.push("EMBARGOED".to_string());
 		}
 		if view.turn_free_draw {
 			my_tags.push("FREE DRAW".to_string());
 		}
 		if !my_tags.is_empty() {
-			texts.push(SceneText::new([
-				my_panel_center[0],
-				my_panel_center[1] + layout.sc(31.0),
-			], my_tags.join(" - "), layout.font(11.0), GOLD, Align2::CENTER_CENTER));
-		}
-		// Remaining tokens as badges.
-		let token_radius = layout.sc(13.0);
-		let count = view.your_tokens.len();
-		if count > 0 {
-			let spacing = layout.sc(31.0);
-			let start_x = my_panel_center[0] - spacing * (count as f32 - 1.0) * 0.5;
-			let y = my_panel_center[1] + layout.sc(54.0);
-			for (index, token) in view.your_tokens.iter().enumerate() {
-				let c = [start_x + index as f32 * spacing, y];
-				draw_token_badge(
-					shapes,
-					texts,
-					c,
-					token_radius,
-					*token,
-					1.0,
-					layout.font(9.5).max(7.0),
-				);
-			}
-		} else {
-			texts.push(SceneText::new([
-				my_panel_center[0],
-				my_panel_center[1] + layout.sc(54.0),
-			], "no shift tokens left", layout.font(11.0), TEXT_DIM, Align2::CENTER_CENTER));
-		}
-		// Played tokens along the left spine of my panel.
-		let mut played_y = my_panel_center[1] + layout.sc(18.0);
-		for token in me.played_tokens.iter().rev().take(3) {
-			draw_token_badge(shapes, texts, [
-				my_panel_center[0] + my_panel_half[0] - layout.sc(18.0),
-				played_y,
-			], layout.sc(9.0), *token, 0.8, layout.font(7.5).max(6.0));
-			played_y -= layout.sc(19.0);
+			texts.push(SceneText::new(
+				layout.map(my_metrics.footer_center()),
+				my_tags.join(" - "),
+				layout.font(10.5),
+				GOLD,
+				Align2::CENTER_CENTER,
+			));
 		}
 
 		// My hand: face up, larger. Drawn cards sit outside their family until discarded.
@@ -1019,6 +1058,9 @@ impl TableScreen {
 		for flight in &self.card_flights {
 			draw_card_flight(shapes, texts, layout, &self.outlines, pulse, ui_scale, now, flight);
 		}
+		for flight in &self.chip_flights {
+			draw_chip_flight(shapes, layout, now, flight);
+		}
 	}
 
 	fn advance_pile_hover(&mut self, now: Instant, hovered: Option<usize>) {
@@ -1051,7 +1093,34 @@ impl TableScreen {
 		}
 	}
 
-	fn advance_opponent_discards(&mut self, now: Instant, view: &PlayerView) {
+	fn advance_chip_flights(&mut self, now: Instant, view: &PlayerView) -> [bool; 4] {
+		let count = view.players.len().min(4);
+		let mut current = [(0u8, 0u8); 4];
+		for (index, player) in view.players.iter().enumerate().take(count) {
+			current[index] = (player.chips, player.hand_pot);
+		}
+		let mut paid = [false; 4];
+		if let Some(previous) = self.last_chip_state {
+			for index in 0..count {
+				let (old_chips, old_pot) = previous[index];
+				let (new_chips, new_pot) = current[index];
+				if (
+					old_chips == new_chips.saturating_add(1)
+					&& new_pot == old_pot.saturating_add(1)
+				) {
+					paid[index] = true;
+					self.chip_flights.push(ChipFlight { seat: index as PlayerId, started: now });
+				}
+			}
+		}
+		self.last_chip_state = Some(current);
+		self
+		. chip_flights
+		. retain(|flight| flight_progress(flight.started, now) < 1.0);
+		paid
+	}
+
+	fn advance_opponent_discards(&mut self, now: Instant, view: &PlayerView, paid: &[bool; 4]) {
 		let current = match &view.phase {
 			ViewPhase::Discard { family, source } => {
 				view
@@ -1077,6 +1146,11 @@ impl TableScreen {
 		};
 		if !same {
 			if let Some(old) = self.opponent_discard_watch.take() {
+				self
+				. card_flights
+				. retain(|flight| {
+					!matches!(flight.to, CardSlot::OpponentOutside { seat, .. } if seat == old.seat)
+				});
 				if let Some(card) = view.piles.family(old.family).discard_top {
 					let drawn_discarded = (
 						old.source.kind == PileKind::Discard && old.drawn == Some(card)
@@ -1095,6 +1169,7 @@ impl TableScreen {
 						to_face_up: true,
 						fade_out: true,
 						arc: 18.0,
+						delay: 0.0,
 						outline: FlightOutline::None,
 						started: now,
 					});
@@ -1115,6 +1190,7 @@ impl TableScreen {
 									to_face_up: false,
 									fade_out: false,
 									arc: 4.0,
+									delay: 0.0,
 									outline: FlightOutline::None,
 									started: now,
 								});
@@ -1138,6 +1214,11 @@ impl TableScreen {
 					to_face_up: face_up,
 					fade_out: false,
 					arc: 22.0,
+					delay: if paid[usize::from(new.seat)] {
+						CHIP_FLIGHT_SECONDS
+					} else {
+						0.0
+					},
 					outline: FlightOutline::None,
 					started: now,
 				});
@@ -1145,7 +1226,6 @@ impl TableScreen {
 			}
 		}
 	}
-
 
 	fn pile_hover_callout(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
 		for (index, progress) in self.pile_hover.iter().enumerate() {
@@ -1937,6 +2017,7 @@ struct Layout {
 	oy: f32,
 	w: f32,
 	h: f32,
+	you: PlayerId,
 	opponents: Vec<OppSlot>,
 	piles: [PileSlot; 4],
 	my_hand_centers: [[f32; 2]; 2],
@@ -1956,12 +2037,16 @@ impl Layout {
 		let count = opponents_order.len();
 		let mut opponents = Vec::with_capacity(count);
 		for (index, player) in opponents_order.into_iter().enumerate() {
-			let x = if count == 1 {
-				500.0
-			} else {
-				230.0 + index as f32 * (540.0 / (count as f32 - 1.0))
+			let x = match count {
+				1 => 500.0,
+				2 => 270.0 + index as f32 * 460.0,
+				_ => 170.0 + index as f32 * 330.0,
 			};
-			opponents.push(OppSlot { player, center: [x, 122.0], half: [114.0, 72.0] });
+			opponents.push(OppSlot {
+				player,
+				center: [x, OPPONENT_PANEL_Y],
+				half: OPPONENT_PANEL_HALF,
+			});
 		}
 		let pile_center = |x: f32| PileSlot { center: [x, 312.0], half: [35.0, 49.0] };
 		let piles = [pile_center(316.0), pile_center(424.0), pile_center(576.0), pile_center(684.0)];
@@ -1971,6 +2056,7 @@ impl Layout {
 			oy,
 			w: screen[0],
 			h: screen[1],
+			you: view.you,
 			opponents,
 			piles,
 			my_hand_centers: [[436.0, 520.0], [564.0, 520.0]],
@@ -2005,6 +2091,11 @@ impl Layout {
 	fn hand_hit(&self, base_center: [f32; 2], pos: [f32; 2]) -> bool {
 		let rect = BaseRect { center: base_center, half: HAND_HIT_HALF };
 		self.hit(rect, pos)
+	}
+
+	fn chip_tile_center(&self, seat: PlayerId, tile: ChipTile) -> Option<[f32; 2]> {
+		let metrics = PanelMetrics::from_seat(self, seat)?;
+		Some(self.map(metrics.chip_tile_center(tile)))
 	}
 
 	fn slot_rect(&self, slot: CardSlot) -> Option<([f32; 2], [f32; 2])> {
@@ -2055,6 +2146,173 @@ impl Layout {
 	}
 }
 
+fn draw_panel_tile(shapes: &mut Vec<Shape>, center: [f32; 2], size: [f32; 2], radius: f32) {
+	shapes.push(Shape::rect(
+		center,
+		[size[0] + 2.0, size[1] + 2.0],
+		radius + 1.0,
+		GOLD_DIM.with_alpha(0.40),
+	));
+	shapes.push(Shape::rect(center, size, radius, Color::rgba(0.15, 0.16, 0.20, 0.88)));
+}
+
+fn draw_panel_shell(
+	shapes: &mut Vec<Shape>,
+	layout: &Layout,
+	metrics: PanelMetrics,
+	active: f32,
+	pulse: f32,
+	dimmed: bool,
+) {
+	let center = layout.map(metrics.center);
+	let half = [layout.sc(metrics.half[0]), layout.sc(metrics.half[1])];
+	let size = [half[0] * 2.0, half[1] * 2.0];
+	outline::draw(shapes, center, size, layout.sc(16.0), active, pulse, layout.s);
+	let base_alpha = if dimmed { 0.45 } else { 0.92 };
+	shapes.push(Shape::rect(center, size, layout.sc(16.0), PANEL.with_alpha(base_alpha)));
+	if active > 0.001 {
+		shapes.push(Shape::rect(center, [
+			size[0] - layout.sc(4.0),
+			size[1] - layout.sc(4.0),
+		], layout.sc(14.0), PANEL.with_alpha(0.95 * active)));
+	}
+}
+
+fn draw_chip_column(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	metrics: PanelMetrics,
+	chips: u8,
+	hand_pot: u8,
+) {
+	let label_font = layout.font(if metrics.compact { 9.0 } else { 10.5 });
+	let tile_size_base = metrics.chip_tile_size();
+	let tile_size = [layout.sc(tile_size_base[0]), layout.sc(tile_size_base[1])];
+	let rows = [
+		(ChipTile::Hand, format!("Hand ({chips})"), chips, GOLD),
+		(ChipTile::Pot, format!("Pot ({hand_pot})"), hand_pot, POT_CHIP_COLOR),
+	];
+	for (tile, label, count, color) in rows {
+		texts.push(SceneText::new(
+			layout.map(metrics.chip_label_center(tile)),
+			label,
+			label_font,
+			CREAM,
+			Align2::CENTER_CENTER,
+		));
+		let center = layout.map(metrics.chip_tile_center(tile));
+		draw_panel_tile(shapes, center, tile_size, layout.sc(7.0));
+		let radius = layout.sc(tile_size_base[1] * 0.22);
+		let stack_center = [center[0], center[1] + tile_size[1] * 0.29];
+		draw_chip_stack(shapes, stack_center, count, radius, 1.0, color);
+	}
+}
+
+fn draw_token_back(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	center: [f32; 2],
+	radius: f32,
+) {
+	shapes.push(Shape::circle(center, radius, GOLD_DIM.with_alpha(0.85)));
+	shapes.push(Shape::circle(center, radius * 0.82, Color::rgb(0.10, 0.08, 0.07)));
+	texts.push(SceneText::new(
+		center,
+		"?",
+		layout.font(9.0).max(7.0),
+		TEXT_DIM,
+		Align2::CENTER_CENTER,
+	));
+}
+
+fn draw_token_column(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	metrics: PanelMetrics,
+	slots: [TokenSlot; 3],
+) {
+	let slot_size_base = metrics.token_slot_size();
+	let slot_size = [layout.sc(slot_size_base[0]), layout.sc(slot_size_base[1])];
+	let name_font = layout.font(8.6);
+	let badge_radius = if metrics.compact { layout.sc(11.0) } else { layout.sc(10.5) };
+	let badge_font = layout.font(if metrics.compact { 8.0 } else { 8.5 }).max(6.5);
+	for (index, slot) in slots.iter().enumerate() {
+		let center = layout.map(metrics.token_slot_center(index));
+		draw_panel_tile(shapes, center, slot_size, layout.sc(7.0));
+		let badge_center = if metrics.compact {
+			center
+		} else {
+			[center[0] - slot_size[0] * 0.5 + layout.sc(17.0), center[1]]
+		};
+		match slot {
+			TokenSlot::Empty => {}
+			TokenSlot::Hidden => draw_token_back(shapes, texts, layout, badge_center, badge_radius),
+			TokenSlot::Active(token) => {
+				draw_token_badge(
+					shapes,
+					texts,
+					badge_center,
+					badge_radius,
+					*token,
+					1.0,
+					badge_font,
+				);
+				if !metrics.compact {
+					texts.push(SceneText::new(
+						[center[0] - slot_size[0] * 0.5 + layout.sc(32.0), center[1]],
+						token.name(),
+						name_font,
+						CREAM,
+						Align2::LEFT_CENTER,
+					));
+				}
+			}
+			TokenSlot::Used(token) => {
+				draw_token_badge_dimmed(
+					shapes,
+					texts,
+					badge_center,
+					badge_radius,
+					*token,
+					1.0,
+					badge_font,
+				);
+				if !metrics.compact {
+					texts.push(SceneText::new(
+						[center[0] - slot_size[0] * 0.5 + layout.sc(32.0), center[1]],
+						token.name(),
+						name_font,
+						TEXT_DIM,
+						Align2::LEFT_CENTER,
+					));
+				}
+			}
+		}
+	}
+}
+
+fn draw_chip_flight(shapes: &mut Vec<Shape>, layout: &Layout, now: Instant, flight: &ChipFlight) {
+	let progress = flight_progress_duration(flight.started, now, CHIP_FLIGHT_SECONDS);
+	if progress >= 1.0 {
+		return;
+	}
+	let Some(from) = layout.chip_tile_center(flight.seat, ChipTile::Hand) else {
+		return;
+	};
+	let Some(to) = layout.chip_tile_center(flight.seat, ChipTile::Pot) else {
+		return;
+	};
+	let eased = outline::smoothstep(progress);
+	let center = [
+		from[0] + (to[0] - from[0]) * eased,
+		from[1] + (to[1] - from[1]) * eased - layout.sc(12.0) * (PI * eased).sin(),
+	];
+	draw_chip_stack(shapes, center, 1, layout.sc(7.5), 1.0, GOLD);
+}
+
 fn opponent_panel_center(layout: &Layout, seat: PlayerId) -> Option<[f32; 2]> {
 	layout
 	. opponents
@@ -2096,7 +2354,7 @@ fn draw_card_flight(
 	now: Instant,
 	flight: &CardFlight,
 ) {
-	let progress = flight_progress(flight.started, now);
+	let progress = flight.progress(now);
 	if progress >= 1.0 {
 		return;
 	}
@@ -2207,7 +2465,11 @@ fn discard_hover_slot(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> 
 }
 
 fn flight_progress(started: Instant, now: Instant) -> f32 {
-	(now.duration_since(started).as_secs_f32() / outline::OUTLINE_SECONDS).clamp(0.0, 1.0)
+	flight_progress_duration(started, now, outline::OUTLINE_SECONDS)
+}
+
+fn flight_progress_duration(started: Instant, now: Instant, duration: f32) -> f32 {
+	(now.duration_since(started).as_secs_f32() / duration).clamp(0.0, 1.0)
 }
 
 fn click_pointer(ctx: &Context) -> Option<[f32; 2]> {

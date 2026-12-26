@@ -381,3 +381,34 @@ pub fn draw_token_badge(
 		align: Align2::CENTER_CENTER,
 	});
 }
+
+/// Circular spent-token badge drawn in muted grey colours.
+pub fn draw_token_badge_dimmed(
+	out: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	center: [f32; 2],
+	radius: f32,
+	token: ShiftToken,
+	alpha: f32,
+	font_px: f32,
+) {
+	let rim = Color::rgb(0.44, 0.46, 0.50);
+	let face = Color::rgb(0.17, 0.18, 0.21);
+	let accent = Color::rgb(0.35, 0.37, 0.41);
+	let bg = Color::rgb(0.10, 0.11, 0.13);
+	out.push(Shape::circle([
+		center[0],
+		center[1] + radius * 0.10,
+	], radius, Color::rgba(0.0, 0.0, 0.0, 0.4 * alpha)));
+	out.push(Shape::circle(center, radius, rim.with_alpha(0.85 * alpha)));
+	out.push(Shape::circle(center, radius * 0.82, face.with_alpha(alpha)));
+	out.push(Shape::circle(center, radius * 0.82, accent.with_alpha(0.30 * alpha)));
+	out.push(Shape::circle(center, radius * 0.74, bg.with_alpha(alpha)));
+	texts.push(SceneText {
+		pos: [center[0], center[1]],
+		text: token_abbrev(token).to_string(),
+		size: font_px.max(7.0),
+		color: c32(accent.with_alpha(alpha)),
+		align: Align2::CENTER_CENTER,
+	});
+}
