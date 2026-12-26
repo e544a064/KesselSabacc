@@ -23,6 +23,7 @@ use kessel_render::Color;
 use kessel_render::Shape;
 
 use crate::art::*;
+use crate::outline;
 use crate::session::SeatDisplay;
 use crate::session::TableKind;
 use crate::session::TableSession;
@@ -30,11 +31,58 @@ use crate::session::TableSession;
 const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
 const PILE_HOVER_SECONDS: f32 = 0.2;
-const PILE_LEGAL_SECONDS: f32 = 0.22;
-const TURN_FADE_SECONDS: f32 = 0.28;
-const TURN_FLASH_SECONDS: f32 = 0.4;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
+
+#[derive(Default)]
+struct Outlines {
+	seats: [outline::Outline; 4],
+	hand: outline::Outline,
+	piles: [outline::Outline; 4],
+	frame: Option<Instant>,
+}
+
+impl Outlines {
+	fn advance(&mut self, now: Instant, view: &PlayerView) {
+		let dt = (
+			self
+			. frame
+			. map(|previous| now.duration_since(previous).as_secs_f32().min(0.05))
+			. unwrap_or(0.0)
+		);
+		self.frame = Some(now);
+		let turn_phase = matches!(
+			view.phase,
+			ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. }
+		);
+		for seat in 0..view.players.len().min(4) {
+			let id = seat as PlayerId;
+			let target = if id == view.you {
+				view.active == Some(id) && turn_phase
+			} else {
+				view.active == Some(id)
+			};
+			self.seats[seat].animate(target, dt);
+		}
+		let hand_target = view.active == Some(view.you) && matches!(view.phase, ViewPhase::Turn);
+		self.hand.animate(hand_target, dt);
+		for (index, pile) in self.piles.iter_mut().enumerate() {
+			pile.animate(legal_pile(view, pile_source(index)), dt);
+		}
+	}
+
+	fn seat(&self, seat: usize) -> f32 {
+		self.seats[seat].strength()
+	}
+
+	fn hand(&self) -> f32 {
+		self.hand.strength()
+	}
+
+	fn pile(&self, index: usize) -> f32 {
+		self.piles[index].strength()
+	}
+}
 
 #[derive(Default)]
 pub struct SceneOut {
@@ -50,13 +98,8 @@ pub struct TableScreen {
 	pick_selection: Vec<ShiftToken>,
 	last_token_clicked: Option<ShiftToken>,
 	pile_hover: [f32; 4],
-	pile_legal: [f32; 4],
-	seat_glow: [f32; 4],
-	seat_flash: [f32; 4],
-	seat_active: [bool; 4],
-	hand_glow: f32,
+	outlines: Outlines,
 	hover_frame: Option<Instant>,
-	outline_frame: Option<Instant>,
 }
 
 impl TableScreen {
@@ -69,13 +112,8 @@ impl TableScreen {
 			pick_selection: Vec::new(),
 			last_token_clicked: None,
 			pile_hover: [0.0; 4],
-			pile_legal: [0.0; 4],
-			seat_glow: [0.0; 4],
-			seat_flash: [0.0; 4],
-			seat_active: [false; 4],
-			hand_glow: 0.0,
+			outlines: Outlines::default(),
 			hover_frame: None,
-			outline_frame: None,
 		}
 	}
 
@@ -124,7 +162,7 @@ impl TableScreen {
 			None
 		};
 		self.advance_pile_hover(now, hovered);
-		self.advance_outlines(now, &view);
+		self.outlines.advance(now, &view);
 		if hovered.is_some() {
 			ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
 		}
@@ -256,19 +294,18 @@ impl TableScreen {
 			));
 			let seat_index = usize::from(slot.player);
 			let is_active = view.active == Some(slot.player);
-			let active = eased_transition(self.seat_glow[seat_index]);
-			let flash = self.seat_flash[seat_index];
+			let active = self.outlines.seat(seat_index);
 			let panel_center = layout.map(slot.center);
 			let panel_half = [layout.sc(slot.half[0]), layout.sc(slot.half[1])];
-			if active > 0.001 {
-				let extra = (
-					layout.sc(6.0) * (0.75 + 0.25 * active) + layout.sc(2.5) * flash
-				);
-				shapes.push(Shape::rect(panel_center, [
-					panel_half[0] * 2.0 + extra,
-					panel_half[1] * 2.0 + extra,
-				], layout.sc(18.0), turn_outline_color(active, flash, pulse)));
-			}
+			outline::draw(
+				shapes,
+				panel_center,
+				[panel_half[0] * 2.0, panel_half[1] * 2.0],
+				layout.sc(16.0),
+				active,
+				pulse,
+				layout.s,
+			);
 			shapes.push(Shape::rect(panel_center, [
 				panel_half[0] * 2.0,
 				panel_half[1] * 2.0,
@@ -307,7 +344,7 @@ impl TableScreen {
 				);
 				let face = card_face.as_ref().map(|hand| hand[index]);
 				let squash = if revealed_phase && card_face.is_some() { flip_squash } else { 1.0 };
-				draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, None, squash, ui_scale);
+				draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, squash, ui_scale);
 			}
 
 			// Chips / hand pot.
@@ -400,7 +437,6 @@ impl TableScreen {
 						badge_radius,
 						*token,
 						0.95,
-						None,
 						layout.font(8.0).max(6.0),
 					);
 				}
@@ -414,24 +450,13 @@ impl TableScreen {
 			let kind = PILE_KINDS[index];
 			let base_center = layout.map(slot.center);
 			let base_size = [layout.sc(slot.half[0] * 2.0), layout.sc(slot.half[1] * 2.0)];
-			let hover = eased_transition(self.pile_hover[index]);
+			let hover = outline::smoothstep(self.pile_hover[index]);
 			let center = [base_center[0], base_center[1] - layout.sc(8.0) * hover];
 			let grow = 1.0 + 0.05 * hover;
 			let size = [base_size[0] * grow, base_size[1] * grow];
-			let legal = eased_transition(self.pile_legal[index]);
-			let highlight = if legal > 0.001 || hover > 0.001 {
-				let base = (0.45 + 0.45 * pulse) * legal;
-				Some(GOLD.with_alpha((base + (1.0 - base) * hover).clamp(0.0, 1.0)))
-			} else {
-				None
-			};
+			let legal = self.outlines.pile(index);
 			let count_color = CREAM.mix(GOLD, legal);
-			if hover > 0.001 {
-				shapes.push(Shape::rect(center, [
-					size[0] + layout.sc(16.0) * hover,
-					size[1] + layout.sc(16.0) * hover,
-				], layout.sc(12.0), GOLD.with_alpha(0.20 * hover)));
-			}
+			outline::draw(shapes, center, size, size[0] * 0.09, legal, pulse, layout.s);
 			let pile = view.piles.family(family);
 			match kind {
 				PileKind::Draw => {
@@ -450,12 +475,11 @@ impl TableScreen {
 							Some(hidden),
 							false,
 							1.0,
-							highlight,
 							1.0,
 							ui_scale,
 						);
 					} else {
-						empty_pile(shapes, texts, center, size, highlight, layout);
+						empty_pile(shapes, texts, center, size, layout);
 					}
 					texts.push(SceneText::new([
 						base_center[0],
@@ -483,12 +507,11 @@ impl TableScreen {
 							Some(top),
 							true,
 							1.0,
-							highlight,
 							1.0,
 							ui_scale,
 						);
 					} else {
-						empty_pile(shapes, texts, center, size, highlight, layout);
+						empty_pile(shapes, texts, center, size, layout);
 					}
 					texts.push(SceneText::new([
 						base_center[0],
@@ -510,17 +533,16 @@ impl TableScreen {
 		let me = &view.players[my_seat];
 		let my_panel_center = layout.map([128.0, 520.0]);
 		let my_panel_half = [layout.sc(112.0), layout.sc(84.0)];
-		let my_active = eased_transition(self.seat_glow[my_seat]);
-		let my_flash = self.seat_flash[my_seat];
-		if my_active > 0.001 {
-			let extra = (
-				layout.sc(6.0) * (0.75 + 0.25 * my_active) + layout.sc(2.5) * my_flash
-			);
-			shapes.push(Shape::rect(my_panel_center, [
-				my_panel_half[0] * 2.0 + extra,
-				my_panel_half[1] * 2.0 + extra,
-			], layout.sc(18.0), turn_outline_color(my_active, my_flash, pulse)));
-		}
+		let my_active = self.outlines.seat(my_seat);
+		outline::draw(
+			shapes,
+			my_panel_center,
+			[my_panel_half[0] * 2.0, my_panel_half[1] * 2.0],
+			layout.sc(16.0),
+			my_active,
+			pulse,
+			layout.s,
+		);
 		shapes.push(Shape::rect(my_panel_center, [
 			my_panel_half[0] * 2.0,
 			my_panel_half[1] * 2.0,
@@ -589,7 +611,6 @@ impl TableScreen {
 					token_radius,
 					*token,
 					1.0,
-					None,
 					layout.font(9.5).max(7.0),
 				);
 			}
@@ -605,24 +626,27 @@ impl TableScreen {
 			draw_token_badge(shapes, texts, [
 				my_panel_center[0] + my_panel_half[0] - layout.sc(18.0),
 				played_y,
-			], layout.sc(9.0), *token, 0.8, None, layout.font(7.5).max(6.0));
+			], layout.sc(9.0), *token, 0.8, layout.font(7.5).max(6.0));
 			played_y -= layout.sc(19.0);
 		}
 
 		// My hand: face up, larger. Show a brief pop when the view changed.
 		if let Some(hand) = view.your_hand {
-			let hand_glow = eased_transition(self.hand_glow);
-			let hand_alpha = (0.18 + 0.15 * pulse + 0.25 * self.seat_flash[my_seat]) * hand_glow;
-			let active_glow = if hand_glow > 0.001 {
-				Some(GOLD.with_alpha(hand_alpha))
-			} else {
-				None
-			};
+			let hand_glow = self.outlines.hand();
 			for index in 0..2usize {
 				let center = layout.map(layout.my_hand_centers[index]);
 				let base_size = [layout.sc(112.0), layout.sc(156.0)];
 				let squash = 1.0;
 				let card_size = if index == 0 { [base_size[0] * pop, base_size[1] * pop] } else { base_size };
+				outline::draw(
+					shapes,
+					center,
+					card_size,
+					card_size[0] * 0.09,
+					hand_glow,
+					pulse,
+					layout.s,
+				);
 				draw_card(
 					shapes,
 					texts,
@@ -631,7 +655,6 @@ impl TableScreen {
 					Some(hand[index]),
 					true,
 					1.0,
-					active_glow,
 					squash,
 					ui_scale,
 				);
@@ -657,14 +680,22 @@ impl TableScreen {
 						layout.sc(104.0),
 					], layout.sc(18.0), PANEL.with_alpha(0.94)));
 					let die_size = layout.sc(58.0) * pop;
-					draw_die(shapes, [
-						c[0] - layout.sc(36.0),
-						c[1],
-					], die_size, offer.dice[0], 1.0, Some(GOLD.with_alpha(0.5)));
-					draw_die(shapes, [
-						c[0] + layout.sc(36.0),
-						c[1],
-					], die_size, offer.dice[1], 1.0, Some(GOLD.with_alpha(0.5)));
+					draw_roll_die(
+						shapes,
+						layout,
+						pulse,
+						[c[0] - layout.sc(36.0), c[1]],
+						die_size,
+						offer.dice[0],
+					);
+					draw_roll_die(
+						shapes,
+						layout,
+						pulse,
+						[c[0] + layout.sc(36.0), c[1]],
+						die_size,
+						offer.dice[1],
+					);
 					let chooser = (
 						seats.get(usize::from(offer.player)).map(|info| info.name.clone()).unwrap_or_default()
 					);
@@ -681,62 +712,28 @@ impl TableScreen {
 					layout.sc(104.0),
 				], layout.sc(18.0), PANEL.with_alpha(0.94)));
 				let die_size = layout.sc(58.0) * pop;
-				draw_die(shapes, [
-					c[0] - layout.sc(36.0),
-					c[1],
-				], die_size, dice[0], 1.0, Some(GOLD.with_alpha(0.5)));
-				draw_die(shapes, [
-					c[0] + layout.sc(36.0),
-					c[1],
-				], die_size, dice[1], 1.0, Some(GOLD.with_alpha(0.5)));
+				draw_roll_die(
+					shapes,
+					layout,
+					pulse,
+					[c[0] - layout.sc(36.0), c[1]],
+					die_size,
+					dice[0],
+				);
+				draw_roll_die(
+					shapes,
+					layout,
+					pulse,
+					[c[0] + layout.sc(36.0), c[1]],
+					die_size,
+					dice[1],
+				);
 				texts.push(SceneText::new([
 					c[0],
 					c[1] + layout.sc(40.0),
 				], "Prime Sabacc roll", layout.font(11.0), CREAM, Align2::CENTER_CENTER));
 			}
 			_ => {}
-		}
-	}
-
-	fn advance_outlines(&mut self, now: Instant, view: &PlayerView) {
-		let dt = (
-			self
-			. outline_frame
-			. map(|previous| now.duration_since(previous).as_secs_f32().min(0.05))
-			. unwrap_or(0.0)
-		);
-		self.outline_frame = Some(now);
-		let turn_phase = matches!(
-			view.phase,
-			ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. }
-		);
-		for seat in 0..view.players.len().min(4) {
-			let id = seat as PlayerId;
-			let target = if id == view.you {
-				view.active == Some(id) && turn_phase
-			} else {
-				view.active == Some(id)
-			};
-			if target && !self.seat_active[seat] {
-				self.seat_flash[seat] = 1.0;
-			}
-			self.seat_active[seat] = target;
-			self.seat_glow[seat] = advance_toward(
-				self.seat_glow[seat],
-				if target { 1.0 } else { 0.0 },
-				dt / TURN_FADE_SECONDS,
-			);
-			self.seat_flash[seat] = (self.seat_flash[seat] - dt / TURN_FLASH_SECONDS).max(0.0);
-		}
-		let hand_target = view.active == Some(view.you) && matches!(view.phase, ViewPhase::Turn);
-		self.hand_glow = advance_toward(
-			self.hand_glow,
-			if hand_target { 1.0 } else { 0.0 },
-			dt / TURN_FADE_SECONDS,
-		);
-		for (index, progress) in self.pile_legal.iter_mut().enumerate() {
-			let target = if legal_pile(view, pile_source(index)) { 1.0 } else { 0.0 };
-			*progress = advance_toward(*progress, target, dt / PILE_LEGAL_SECONDS);
 		}
 	}
 
@@ -757,7 +754,7 @@ impl TableScreen {
 
 	fn pile_hover_callout(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
 		for (index, progress) in self.pile_hover.iter().enumerate() {
-			let eased = eased_transition(*progress);
+			let eased = outline::smoothstep(*progress);
 			if eased <= 0.01 {
 				continue;
 			}
@@ -1613,16 +1610,6 @@ fn hovered_pile(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> Option
 	None
 }
 
-fn eased_transition(progress: f32) -> f32 {
-	let clamped = progress.clamp(0.0, 1.0);
-	clamped * clamped * (3.0 - 2.0 * clamped)
-}
-
-fn turn_outline_color(active: f32, flash: f32, pulse: f32) -> Color {
-	let alpha = ((0.35 + 0.35 * pulse + 0.35 * flash) * active).clamp(0.0, 0.95);
-	GOLD.with_alpha(alpha)
-}
-
 fn advance_toward(current: f32, target: f32, step: f32) -> f32 {
 	if current < target {
 		(current + step).min(target)
@@ -1645,19 +1632,26 @@ fn pile_hover_label(index: usize, free_draw: bool) -> String {
 	}
 }
 
+fn draw_roll_die(
+	shapes: &mut Vec<Shape>,
+	layout: &Layout,
+	pulse: f32,
+	center: [f32; 2],
+	size: f32,
+	value: u8,
+) {
+	outline::draw(shapes, center, [size, size], size * 0.18, 1.0, pulse, layout.s);
+	draw_die(shapes, center, size, value, 1.0);
+}
+
 fn empty_pile(
 	shapes: &mut Vec<Shape>,
 	texts: &mut Vec<SceneText>,
 	center: [f32; 2],
 	size: [f32; 2],
-	highlight: Option<Color>,
 	layout: &Layout,
 ) {
-	let color = match highlight {
-		Some(glow) => glow.with_alpha((glow.a * 0.85).min(0.75)),
-		None => PANEL.with_alpha(0.7),
-	};
-	shapes.push(Shape::rect(center, size, size[0] * 0.1, color));
+	shapes.push(Shape::rect(center, size, size[0] * 0.1, PANEL.with_alpha(0.7)));
 	shapes.push(Shape::rect(center, [size[0] * 0.88, size[1] * 0.90], size[0] * 0.08, FELT.with_alpha(0.45)));
 	texts.push(SceneText::new(center, "EMPTY", layout.font(10.0), TEXT_DIM, Align2::CENTER_CENTER));
 }

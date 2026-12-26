@@ -183,7 +183,6 @@ pub fn draw_card(
 	face: Option<Card>,
 	face_up: bool,
 	alpha: f32,
-	highlight: Option<Color>,
 	squash: f32,
 	ui_scale: f32,
 ) {
@@ -193,9 +192,6 @@ pub fn draw_card(
 	let w = size[0] * squash.abs();
 	let h = size[1];
 	let half = [w * 0.5, h * 0.5];
-	if let Some(glow) = highlight {
-		out.push(Shape::rect(center, [w + 10.0, h + 10.0], w * 0.16, glow.with_alpha(0.55 * alpha)));
-	}
 	// Drop shadow.
 	out.push(Shape::rect([
 		center[0],
@@ -329,18 +325,8 @@ pub fn draw_chip_stack(
 
 // ---- dice ------------------------------------------------------------------------
 
-pub fn draw_die(
-	out: &mut Vec<Shape>,
-	center: [f32; 2],
-	size: f32,
-	value: u8,
-	alpha: f32,
-	highlight: Option<Color>,
-) {
+pub fn draw_die(out: &mut Vec<Shape>, center: [f32; 2], size: f32, value: u8, alpha: f32) {
 	let half = size * 0.5;
-	if let Some(glow) = highlight {
-		out.push(Shape::rect(center, [size + 8.0, size + 8.0], size * 0.24, glow.with_alpha(0.6 * alpha)));
-	}
 	out.push(Shape::rect([
 		center[0],
 		center[1] + size * 0.05,
@@ -377,12 +363,8 @@ pub fn draw_token_badge(
 	radius: f32,
 	token: ShiftToken,
 	alpha: f32,
-	highlight: Option<Color>,
 	font_px: f32,
 ) {
-	if let Some(glow) = highlight {
-		out.push(Shape::circle(center, radius + 4.0, glow.with_alpha(0.55 * alpha)));
-	}
 	out.push(Shape::circle([
 		center[0],
 		center[1] + radius * 0.10,

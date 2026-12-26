@@ -7,6 +7,7 @@ use winit::event_loop::EventLoop;
 
 mod app;
 mod art;
+mod outline;
 mod paths;
 mod session;
 mod table;
