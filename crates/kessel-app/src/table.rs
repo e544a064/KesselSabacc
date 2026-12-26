@@ -30,6 +30,9 @@ use crate::session::TableSession;
 const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
 const PILE_HOVER_SECONDS: f32 = 0.2;
+const PILE_LEGAL_SECONDS: f32 = 0.22;
+const TURN_FADE_SECONDS: f32 = 0.28;
+const TURN_FLASH_SECONDS: f32 = 0.4;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
 
@@ -47,7 +50,13 @@ pub struct TableScreen {
 	pick_selection: Vec<ShiftToken>,
 	last_token_clicked: Option<ShiftToken>,
 	pile_hover: [f32; 4],
+	pile_legal: [f32; 4],
+	seat_glow: [f32; 4],
+	seat_flash: [f32; 4],
+	seat_active: [bool; 4],
+	hand_glow: f32,
 	hover_frame: Option<Instant>,
+	outline_frame: Option<Instant>,
 }
 
 impl TableScreen {
@@ -60,7 +69,13 @@ impl TableScreen {
 			pick_selection: Vec::new(),
 			last_token_clicked: None,
 			pile_hover: [0.0; 4],
+			pile_legal: [0.0; 4],
+			seat_glow: [0.0; 4],
+			seat_flash: [0.0; 4],
+			seat_active: [false; 4],
+			hand_glow: 0.0,
 			hover_frame: None,
+			outline_frame: None,
 		}
 	}
 
@@ -109,6 +124,7 @@ impl TableScreen {
 			None
 		};
 		self.advance_pile_hover(now, hovered);
+		self.advance_outlines(now, &view);
 		if hovered.is_some() {
 			ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
 		}
@@ -202,7 +218,6 @@ impl TableScreen {
 			((now.duration_since(self.session.last_change).as_secs_f32() * 3.2).sin() * 0.5 + 0.5)
 			. clamp(0.0, 1.0)
 		);
-		let glow = GOLD.with_alpha(0.35 + 0.35 * pulse);
 		let since_change = now.duration_since(self.session.last_change).as_secs_f32();
 		let pop = 1.0 + 0.06 * (1.0 - (since_change / 0.2).clamp(0.0, 1.0)).powi(2);
 
@@ -239,24 +254,30 @@ impl TableScreen {
 				"Seat {}",
 				slot.player + 1,
 			));
+			let seat_index = usize::from(slot.player);
 			let is_active = view.active == Some(slot.player);
+			let active = eased_transition(self.seat_glow[seat_index]);
+			let flash = self.seat_flash[seat_index];
 			let panel_center = layout.map(slot.center);
 			let panel_half = [layout.sc(slot.half[0]), layout.sc(slot.half[1])];
-			if is_active {
+			if active > 0.001 {
+				let extra = (
+					layout.sc(6.0) * (0.75 + 0.25 * active) + layout.sc(2.5) * flash
+				);
 				shapes.push(Shape::rect(panel_center, [
-					panel_half[0] * 2.0 + layout.sc(6.0),
-					panel_half[1] * 2.0 + layout.sc(6.0),
-				], layout.sc(18.0), glow));
+					panel_half[0] * 2.0 + extra,
+					panel_half[1] * 2.0 + extra,
+				], layout.sc(18.0), turn_outline_color(active, flash, pulse)));
 			}
 			shapes.push(Shape::rect(panel_center, [
 				panel_half[0] * 2.0,
 				panel_half[1] * 2.0,
 			], layout.sc(16.0), PANEL.with_alpha(if player.eliminated { 0.45 } else { 0.9 })));
-			if is_active {
+			if active > 0.001 {
 				shapes.push(Shape::rect(panel_center, [
 					panel_half[0] * 2.0 - layout.sc(4.0),
 					panel_half[1] * 2.0 - layout.sc(4.0),
-				], layout.sc(14.0), PANEL.with_alpha(0.92)));
+				], layout.sc(14.0), PANEL.with_alpha(0.92 * active)));
 			}
 			// Subtle family ribbons under the name.
 			shapes.push(Shape::rect(
@@ -353,12 +374,10 @@ impl TableScreen {
 				"{} tokens left",
 				player.tokens_left,
 			) } else { tags.join(" - ") };
-			let tag_color = if is_active && !player.eliminated {
-				GOLD
-			} else if player.eliminated {
+			let tag_color = if player.eliminated {
 				DANGER
 			} else {
-				TEXT_DIM
+				TEXT_DIM.mix(GOLD, active)
 			};
 			texts.push(SceneText::new([
 				panel_center[0],
@@ -395,18 +414,18 @@ impl TableScreen {
 			let kind = PILE_KINDS[index];
 			let base_center = layout.map(slot.center);
 			let base_size = [layout.sc(slot.half[0] * 2.0), layout.sc(slot.half[1] * 2.0)];
-			let source = pile_source(index);
-			let hover = eased_hover(self.pile_hover[index]);
+			let hover = eased_transition(self.pile_hover[index]);
 			let center = [base_center[0], base_center[1] - layout.sc(8.0) * hover];
 			let grow = 1.0 + 0.05 * hover;
 			let size = [base_size[0] * grow, base_size[1] * grow];
-			let legal = legal_pile(view, source);
-			let highlight = if legal || hover > 0.001 {
-				let base = if legal { 0.45 + 0.45 * pulse } else { 0.0 };
+			let legal = eased_transition(self.pile_legal[index]);
+			let highlight = if legal > 0.001 || hover > 0.001 {
+				let base = (0.45 + 0.45 * pulse) * legal;
 				Some(GOLD.with_alpha((base + (1.0 - base) * hover).clamp(0.0, 1.0)))
 			} else {
 				None
 			};
+			let count_color = CREAM.mix(GOLD, legal);
 			if hover > 0.001 {
 				shapes.push(Shape::rect(center, [
 					size[0] + layout.sc(16.0) * hover,
@@ -446,7 +465,7 @@ impl TableScreen {
 						[base_center[0], base_center[1] + base_size[1] * 0.5 + layout.sc(29.0)],
 						format!("{} cards", pile.draw_count),
 						layout.font(11.5),
-						if legal { GOLD } else { CREAM },
+						count_color,
 						Align2::CENTER_CENTER,
 					));
 				}
@@ -479,7 +498,7 @@ impl TableScreen {
 						[base_center[0], base_center[1] + base_size[1] * 0.5 + layout.sc(29.0)],
 						format!("{} card(s)", pile.discard_count),
 						layout.font(11.5),
-						if legal { GOLD } else { CREAM },
+						count_color,
 						Align2::CENTER_CENTER,
 					));
 				}
@@ -487,31 +506,30 @@ impl TableScreen {
 		}
 
 		// My seat panel.
-		let me = &view.players[usize::from(view.you)];
+		let my_seat = usize::from(view.you);
+		let me = &view.players[my_seat];
 		let my_panel_center = layout.map([128.0, 520.0]);
 		let my_panel_half = [layout.sc(112.0), layout.sc(84.0)];
-		let my_turn = view.active == Some(view.you);
-		if (
-			my_turn
-			&& matches!(view.phase, ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. })
-		) {
+		let my_active = eased_transition(self.seat_glow[my_seat]);
+		let my_flash = self.seat_flash[my_seat];
+		if my_active > 0.001 {
+			let extra = (
+				layout.sc(6.0) * (0.75 + 0.25 * my_active) + layout.sc(2.5) * my_flash
+			);
 			shapes.push(Shape::rect(my_panel_center, [
-				my_panel_half[0] * 2.0 + layout.sc(6.0),
-				my_panel_half[1] * 2.0 + layout.sc(6.0),
-			], layout.sc(18.0), glow));
+				my_panel_half[0] * 2.0 + extra,
+				my_panel_half[1] * 2.0 + extra,
+			], layout.sc(18.0), turn_outline_color(my_active, my_flash, pulse)));
 		}
 		shapes.push(Shape::rect(my_panel_center, [
 			my_panel_half[0] * 2.0,
 			my_panel_half[1] * 2.0,
 		], layout.sc(16.0), PANEL.with_alpha(0.92)));
-		if (
-			my_turn
-			&& matches!(view.phase, ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. })
-		) {
+		if my_active > 0.001 {
 			shapes.push(Shape::rect(my_panel_center, [
 				my_panel_half[0] * 2.0 - layout.sc(4.0),
 				my_panel_half[1] * 2.0 - layout.sc(4.0),
-			], layout.sc(14.0), PANEL.with_alpha(0.95)));
+			], layout.sc(14.0), PANEL.with_alpha(0.95 * my_active)));
 		}
 		let my_name = (
 			seats
@@ -593,14 +611,16 @@ impl TableScreen {
 
 		// My hand: face up, larger. Show a brief pop when the view changed.
 		if let Some(hand) = view.your_hand {
+			let hand_glow = eased_transition(self.hand_glow);
+			let hand_alpha = (0.18 + 0.15 * pulse + 0.25 * self.seat_flash[my_seat]) * hand_glow;
+			let active_glow = if hand_glow > 0.001 {
+				Some(GOLD.with_alpha(hand_alpha))
+			} else {
+				None
+			};
 			for index in 0..2usize {
 				let center = layout.map(layout.my_hand_centers[index]);
 				let base_size = [layout.sc(112.0), layout.sc(156.0)];
-				let active_glow = if my_turn && matches!(view.phase, ViewPhase::Turn) {
-					Some(GOLD.with_alpha(0.18 + 0.15 * pulse))
-				} else {
-					None
-				};
 				let squash = 1.0;
 				let card_size = if index == 0 { [base_size[0] * pop, base_size[1] * pop] } else { base_size };
 				draw_card(
@@ -678,6 +698,48 @@ impl TableScreen {
 		}
 	}
 
+	fn advance_outlines(&mut self, now: Instant, view: &PlayerView) {
+		let dt = (
+			self
+			. outline_frame
+			. map(|previous| now.duration_since(previous).as_secs_f32().min(0.05))
+			. unwrap_or(0.0)
+		);
+		self.outline_frame = Some(now);
+		let turn_phase = matches!(
+			view.phase,
+			ViewPhase::Turn | ViewPhase::Discard { .. } | ViewPhase::TokenRoll { .. }
+		);
+		for seat in 0..view.players.len().min(4) {
+			let id = seat as PlayerId;
+			let target = if id == view.you {
+				view.active == Some(id) && turn_phase
+			} else {
+				view.active == Some(id)
+			};
+			if target && !self.seat_active[seat] {
+				self.seat_flash[seat] = 1.0;
+			}
+			self.seat_active[seat] = target;
+			self.seat_glow[seat] = advance_toward(
+				self.seat_glow[seat],
+				if target { 1.0 } else { 0.0 },
+				dt / TURN_FADE_SECONDS,
+			);
+			self.seat_flash[seat] = (self.seat_flash[seat] - dt / TURN_FLASH_SECONDS).max(0.0);
+		}
+		let hand_target = view.active == Some(view.you) && matches!(view.phase, ViewPhase::Turn);
+		self.hand_glow = advance_toward(
+			self.hand_glow,
+			if hand_target { 1.0 } else { 0.0 },
+			dt / TURN_FADE_SECONDS,
+		);
+		for (index, progress) in self.pile_legal.iter_mut().enumerate() {
+			let target = if legal_pile(view, pile_source(index)) { 1.0 } else { 0.0 };
+			*progress = advance_toward(*progress, target, dt / PILE_LEGAL_SECONDS);
+		}
+	}
+
 	fn advance_pile_hover(&mut self, now: Instant, hovered: Option<usize>) {
 		let dt = (
 			self
@@ -689,17 +751,13 @@ impl TableScreen {
 		let step = dt / PILE_HOVER_SECONDS;
 		for (index, progress) in self.pile_hover.iter_mut().enumerate() {
 			let target = if hovered == Some(index) { 1.0 } else { 0.0 };
-			if *progress < target {
-				*progress = (*progress + step).min(target);
-			} else if *progress > target {
-				*progress = (*progress - step).max(target);
-			}
+			*progress = advance_toward(*progress, target, step);
 		}
 	}
 
 	fn pile_hover_callout(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
 		for (index, progress) in self.pile_hover.iter().enumerate() {
-			let eased = eased_hover(*progress);
+			let eased = eased_transition(*progress);
 			if eased <= 0.01 {
 				continue;
 			}
@@ -1555,9 +1613,24 @@ fn hovered_pile(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> Option
 	None
 }
 
-fn eased_hover(progress: f32) -> f32 {
+fn eased_transition(progress: f32) -> f32 {
 	let clamped = progress.clamp(0.0, 1.0);
 	clamped * clamped * (3.0 - 2.0 * clamped)
+}
+
+fn turn_outline_color(active: f32, flash: f32, pulse: f32) -> Color {
+	let alpha = ((0.35 + 0.35 * pulse + 0.35 * flash) * active).clamp(0.0, 0.95);
+	GOLD.with_alpha(alpha)
+}
+
+fn advance_toward(current: f32, target: f32, step: f32) -> f32 {
+	if current < target {
+		(current + step).min(target)
+	} else if current > target {
+		(current - step).max(target)
+	} else {
+		current
+	}
 }
 
 fn pile_hover_label(index: usize, free_draw: bool) -> String {
@@ -1580,8 +1653,11 @@ fn empty_pile(
 	highlight: Option<Color>,
 	layout: &Layout,
 ) {
-	let color = if let Some(glow) = highlight { glow } else { PANEL };
-	shapes.push(Shape::rect(center, size, size[0] * 0.1, color.with_alpha(0.7)));
+	let color = match highlight {
+		Some(glow) => glow.with_alpha((glow.a * 0.85).min(0.75)),
+		None => PANEL.with_alpha(0.7),
+	};
+	shapes.push(Shape::rect(center, size, size[0] * 0.1, color));
 	shapes.push(Shape::rect(center, [size[0] * 0.88, size[1] * 0.90], size[0] * 0.08, FELT.with_alpha(0.45)));
 	texts.push(SceneText::new(center, "EMPTY", layout.font(10.0), TEXT_DIM, Align2::CENTER_CENTER));
 }
