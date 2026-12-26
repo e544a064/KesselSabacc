@@ -1,4 +1,5 @@
 use std::f32::consts::PI;
+use std::time::Duration;
 use std::time::Instant;
 
 use egui::Align2;
@@ -37,6 +38,8 @@ const CHIP_FLIGHT_SECONDS: f32 = 0.2;
 const TOKEN_REVEAL_SECONDS: f32 = 0.2;
 const TOKEN_HOLD_SECONDS: f32 = 0.22;
 const TOKEN_IMPACT_SECONDS: f32 = 0.38;
+const REVEAL_FLIP_SECONDS: f32 = 0.45;
+const DIE_POP_SECONDS: f32 = 0.2;
 const BANNER_FADE_SECONDS: f32 = 0.18;
 const BANNER_BASE_Y: f32 = 236.0;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
@@ -403,6 +406,7 @@ impl TableScreen {
 		let page_h = viewport[1].max(1.0);
 		if page < 520.0 || (page < 780.0 && page_h > page) {
 			self.rotate_prompt(ctx, [page, page_h], &view);
+			self.session.report_animations(None);
 			return;
 		}
 		let layout = Layout::new(&view, [page, page_h]);
@@ -588,6 +592,39 @@ impl TableScreen {
 				self.discard_hover_callout(ctx, &layout, &view);
 			}
 		}
+		let deadline = self.animation_deadline(&view, now);
+		self.session.report_animations(deadline);
+	}
+
+	fn animation_deadline(&self, view: &PlayerView, now: Instant) -> Option<Instant> {
+		let mut deadline: Option<Instant> = None;
+		let include = |deadline: Option<Instant>, end: Instant| -> Option<Instant> {
+			if end > now {
+				Some(deadline.map_or(end, |current| current.max(end)))
+			} else {
+				deadline
+			}
+		};
+		for flight in &self.card_flights {
+			let duration = flight.delay + outline::OUTLINE_SECONDS;
+			deadline = include(deadline, flight.started + Duration::from_secs_f32(duration));
+		}
+		for flight in &self.chip_flights {
+			let end = flight.started + Duration::from_secs_f32(CHIP_FLIGHT_SECONDS);
+			deadline = include(deadline, end);
+		}
+		if let Some(fx) = &self.token_fx {
+			deadline = include(deadline, token_fx_deadline(fx));
+		}
+		if let Some(started) = self.session.reveal_started {
+			let end = started + Duration::from_secs_f32(REVEAL_FLIP_SECONDS);
+			deadline = include(deadline, end);
+		}
+		if matches!(view.phase, ViewPhase::Reveal | ViewPhase::TokenRoll { .. }) {
+			let end = self.session.last_change + Duration::from_secs_f32(DIE_POP_SECONDS);
+			deadline = include(deadline, end);
+		}
+		deadline
 	}
 
 	fn rotate_prompt(&mut self, ctx: &Context, viewport: [f32; 2], view: &PlayerView) {
@@ -637,7 +674,7 @@ impl TableScreen {
 			. clamp(0.0, 1.0)
 		);
 		let since_change = now.duration_since(self.session.last_change).as_secs_f32();
-		let pop = 1.0 + 0.06 * (1.0 - (since_change / 0.2).clamp(0.0, 1.0)).powi(2);
+		let pop = 1.0 + 0.06 * (1.0 - (since_change / DIE_POP_SECONDS).clamp(0.0, 1.0)).powi(2);
 
 		// Table felt.
 		shapes.push(Shape::rect([w * 0.5, h * 0.5], [w + 4.0, h + 4.0], 0.0, BG_DARK));
@@ -655,7 +692,9 @@ impl TableScreen {
 			self
 			. session
 			. reveal_started
-			. map(|started| ((now.duration_since(started).as_secs_f32()) / 0.45).clamp(0.0, 1.0))
+			. map(|started| (
+				(now.duration_since(started).as_secs_f32()) / REVEAL_FLIP_SECONDS
+			).clamp(0.0, 1.0))
 			. unwrap_or(1.0)
 		);
 		let flip_squash = -(flip * PI).cos();
@@ -2698,6 +2737,20 @@ fn draw_token_fx(
 	}
 }
 
+fn token_fx_deadline(fx: &TokenFx) -> Instant {
+	let reveal_hold = TOKEN_REVEAL_SECONDS + TOKEN_HOLD_SECONDS;
+	if fx.prime_pending && fx.fly_started.is_none() && fx.impact_started.is_none() {
+		fx.started + Duration::from_secs_f32(reveal_hold)
+	} else if let Some(impact_started) = fx.impact_started {
+		impact_started + Duration::from_secs_f32(TOKEN_IMPACT_SECONDS)
+	} else if let Some(fly_started) = fx.fly_started {
+		fly_started + Duration::from_secs_f32(outline::OUTLINE_SECONDS + TOKEN_IMPACT_SECONDS)
+	} else {
+		let full = reveal_hold + outline::OUTLINE_SECONDS + TOKEN_IMPACT_SECONDS;
+		fx.started + Duration::from_secs_f32(full)
+	}
+}
+
 fn draw_global_impact(shapes: &mut Vec<Shape>, layout: &Layout, now: Instant, started: Instant) {
 	let elapsed = now.duration_since(started).as_secs_f32();
 	let progress = (elapsed / TOKEN_IMPACT_SECONDS).clamp(0.0, 1.0);
@@ -3114,6 +3167,88 @@ mod tests {
 			SeatDisplay { name: "Bot 2".to_string(), is_bot: true, connected: true },
 		];
 		(view, seats)
+	}
+
+	#[test]
+	fn animation_deadline_waits_for_longest_effect() {
+		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
+		let mut screen = TableScreen::new(session);
+		let view = screen.session.view.clone();
+		let now = Instant::now();
+		assert_eq!(screen.animation_deadline(&view, now), None);
+		screen.card_flights.push(CardFlight {
+			card: Card::number(Family::Sand, 1),
+			from: CardSlot::Pile(PileSource { family: Family::Sand, kind: PileKind::Draw }),
+			to: CardSlot::HandOutside(Family::Sand),
+			from_face_up: false,
+			to_face_up: true,
+			fade_out: false,
+			arc: 0.0,
+			delay: CHIP_FLIGHT_SECONDS,
+			outline: FlightOutline::None,
+			started: now,
+		});
+		screen.chip_flights.push(ChipFlight { seat: 0, started: now });
+		let card_end = now + Duration::from_secs_f32(CHIP_FLIGHT_SECONDS + outline::OUTLINE_SECONDS);
+		assert_eq!(screen.animation_deadline(&view, now), Some(card_end));
+		screen.card_flights.clear();
+		screen.chip_flights.clear();
+		screen.token_fx = Some(TokenFx {
+			seq: 1,
+			token: ShiftToken::FreeDraw,
+			actor: 0,
+			destinations: Vec::new(),
+			started: now,
+			fly_started: None,
+			impact_started: None,
+			prime_pending: false,
+		});
+		let full_seconds = (
+			TOKEN_REVEAL_SECONDS
+			+ TOKEN_HOLD_SECONDS
+			+ outline::OUTLINE_SECONDS
+			+ TOKEN_IMPACT_SECONDS
+		);
+		let full_end = now + Duration::from_secs_f32(full_seconds);
+		assert_eq!(screen.animation_deadline(&view, now), Some(full_end));
+		screen.token_fx = Some(TokenFx {
+			seq: 2,
+			token: ShiftToken::PrimeSabacc,
+			actor: 0,
+			destinations: Vec::new(),
+			started: now,
+			fly_started: None,
+			impact_started: None,
+			prime_pending: true,
+		});
+		let reveal_end = now + Duration::from_secs_f32(TOKEN_REVEAL_SECONDS + TOKEN_HOLD_SECONDS);
+		assert_eq!(screen.animation_deadline(&view, now), Some(reveal_end));
+		screen.token_fx = Some(TokenFx {
+			seq: 2,
+			token: ShiftToken::PrimeSabacc,
+			actor: 0,
+			destinations: Vec::new(),
+			started: now,
+			fly_started: Some(now),
+			impact_started: None,
+			prime_pending: false,
+		});
+		let fly_end = now + Duration::from_secs_f32(outline::OUTLINE_SECONDS + TOKEN_IMPACT_SECONDS);
+		assert_eq!(screen.animation_deadline(&view, now), Some(fly_end));
+		let impact_started = now + Duration::from_millis(100);
+		screen.token_fx.as_mut().expect("token fx").impact_started = Some(impact_started);
+		let impact_end = impact_started + Duration::from_secs_f32(TOKEN_IMPACT_SECONDS);
+		assert_eq!(screen.animation_deadline(&view, now), Some(impact_end));
+		screen.token_fx = None;
+		let mut reveal_view = view;
+		reveal_view.phase = ViewPhase::Reveal;
+		screen.session.last_change = now;
+		screen.session.reveal_started = Some(now);
+		let flip_end = now + Duration::from_secs_f32(REVEAL_FLIP_SECONDS);
+		assert_eq!(screen.animation_deadline(&reveal_view, now), Some(flip_end));
+		screen.session.reveal_started = None;
+		let pop_end = now + Duration::from_secs_f32(DIE_POP_SECONDS);
+		assert_eq!(screen.animation_deadline(&reveal_view, now), Some(pop_end));
 	}
 
 	#[test]

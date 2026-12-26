@@ -138,6 +138,9 @@ pub struct TableSession {
 	pub bot_delay: Duration,
 	presentation: VecDeque<PresentStep>,
 	presentation_wait: Option<Instant>,
+	animation_until: Option<Instant>,
+	awaiting_animations: bool,
+	banner_shown_at: Option<Instant>,
 	queued_action_seq: Option<u32>,
 	queued_active: Option<PlayerId>,
 	banner_seq: u64,
@@ -189,6 +192,9 @@ impl TableSession {
 			bot_delay: Duration::from_millis(bot_delay_ms),
 			presentation: VecDeque::new(),
 			presentation_wait: None,
+			animation_until: None,
+			awaiting_animations: false,
+			banner_shown_at: None,
 			queued_action_seq,
 			queued_active,
 			banner_seq: 0,
@@ -216,6 +222,9 @@ impl TableSession {
 			bot_delay: Duration::from_millis(0),
 			presentation: VecDeque::new(),
 			presentation_wait: None,
+			animation_until: None,
+			awaiting_animations: false,
+			banner_shown_at: None,
 			queued_action_seq,
 			queued_active,
 			banner_seq: 0,
@@ -243,6 +252,9 @@ impl TableSession {
 			bot_delay: Duration::from_millis(0),
 			presentation: VecDeque::new(),
 			presentation_wait: None,
+			animation_until: None,
+			awaiting_animations: false,
+			banner_shown_at: None,
 			queued_action_seq,
 			queued_active,
 			banner_seq: 0,
@@ -270,7 +282,6 @@ impl TableSession {
 					Ok(()) => {
 						self.solo_pending = None;
 						self.refresh_solo_view();
-						self.advance_presentation(Instant::now());
 					}
 					Err(err) => self.notify(format!("Action rejected: {err}")),
 				}
@@ -332,7 +343,22 @@ impl TableSession {
 		self.last_change = now;
 	}
 
+	/// The table reports when the animations for the last applied view will end.
+	pub fn report_animations(&mut self, until: Option<Instant>) {
+		self.awaiting_animations = false;
+		self.animation_until = until;
+	}
+
 	fn advance_presentation(&mut self, now: Instant) {
+		if self.awaiting_animations {
+			return;
+		}
+		if let Some(until) = self.animation_until {
+			if now < until {
+				return;
+			}
+			self.animation_until = None;
+		}
 		if let Some(until) = self.presentation_wait {
 			if now < until {
 				return;
@@ -345,15 +371,29 @@ impl TableSession {
 					let pause = line.actor() != self.view.you;
 					self.banner_seq = self.banner_seq.wrapping_add(1);
 					self.banner = Some(BannerMessage { seq: self.banner_seq, line });
+					self.banner_shown_at = Some(now);
 					if pause {
 						self.presentation_wait = Some(now + PRESENTATION_PAUSE);
 						return;
 					}
 				}
-				PresentStep::Apply(view) => self.apply_view(view, now),
-				PresentStep::Hold(duration) => {
-					self.presentation_wait = Some(now + duration);
+				PresentStep::Apply(view) => {
+					self.apply_view(view, now);
+					self.awaiting_animations = true;
+					self.animation_until = None;
 					return;
+				}
+				PresentStep::Hold(duration) => {
+					let until = (
+						self
+						. banner_shown_at
+						. map(|shown| shown + duration)
+						. unwrap_or(now + duration)
+					);
+					if until > now {
+						self.presentation_wait = Some(until);
+						return;
+					}
 				}
 			}
 		}
@@ -496,6 +536,9 @@ mod tests {
 		let view = session.solo_game.as_ref().expect("game").view_for(0).expect("view");
 		session.queue_view(view);
 		session.advance_presentation(now);
+		assert!(session.awaiting_animations, "the applied view waits for its animation report");
+		session.report_animations(None);
+		session.advance_presentation(now);
 		assert_eq!(
 			session.banner.as_ref().map(|banner| &banner.line),
 			Some(&BannerLine::Turn { actor: 0 }),
@@ -517,29 +560,46 @@ mod tests {
 		);
 		assert!(session.presentation_wait.is_none(), "own draw has no pause");
 		assert!(matches!(session.view.phase, ViewPhase::Discard { family: Family::Blood, .. }));
+		assert!(session.awaiting_animations);
+		let draw_done = now + Duration::from_millis(480);
+		session.report_animations(Some(draw_done));
+		session.advance_presentation(now);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Draw { actor: 0, family: Family::Blood }),
+			"banner stays on the draw while the draw animation runs",
+		);
 		let game = session.solo_game.as_mut().expect("game");
 		game.apply(0, Action::Discard { pick: DiscardPick::Drawn }).expect("discard");
 		let view = game.view_for(0).expect("view");
 		session.queue_view(view);
-		session.advance_presentation(now);
+		session.advance_presentation(draw_done);
 		assert_eq!(
 			session.banner.as_ref().map(|banner| &banner.line),
 			Some(&BannerLine::Discard { actor: 0, card: drawn }),
 		);
 		assert_eq!(session.view.active, Some(1), "own view applies without pause");
-		assert_eq!(session.presentation_wait, Some(now + OWN_BANNER_HOLD));
-		let after_hold = now + OWN_BANNER_HOLD;
-		session.advance_presentation(after_hold);
+		assert!(session.awaiting_animations);
+		let discard_done = draw_done + Duration::from_millis(1200);
+		session.report_animations(Some(discard_done));
+		let hold_expired = draw_done + OWN_BANNER_HOLD + Duration::from_millis(100);
+		session.advance_presentation(hold_expired);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Discard { actor: 0, card: drawn }),
+			"banner stays on the discard until its animation finishes",
+		);
+		session.advance_presentation(discard_done);
 		assert_eq!(
 			session.banner.as_ref().map(|banner| &banner.line),
 			Some(&BannerLine::Turn { actor: 1 }),
 		);
-		assert_eq!(session.presentation_wait, Some(after_hold + PRESENTATION_PAUSE));
+		assert_eq!(session.presentation_wait, Some(discard_done + PRESENTATION_PAUSE));
 		let game = session.solo_game.as_mut().expect("game");
 		game.apply(1, Action::Stand).expect("stand");
 		let view = game.view_for(0).expect("view");
 		session.queue_view(view);
-		let action_shown = after_hold + PRESENTATION_PAUSE;
+		let action_shown = discard_done + PRESENTATION_PAUSE;
 		session.advance_presentation(action_shown);
 		assert_eq!(
 			session.banner.as_ref().map(|banner| &banner.line),
@@ -550,6 +610,20 @@ mod tests {
 		let applied = action_shown + PRESENTATION_PAUSE;
 		session.advance_presentation(applied);
 		assert_eq!(session.view.active, Some(0), "opponent view applied after pause");
+		assert!(session.awaiting_animations);
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Stand { actor: 1 }),
+			"turn banner waits for the animation report",
+		);
+		session.advance_presentation(applied + Duration::from_secs(5));
+		assert_eq!(
+			session.banner.as_ref().map(|banner| &banner.line),
+			Some(&BannerLine::Stand { actor: 1 }),
+			"no next step runs before the table reports animations",
+		);
+		session.report_animations(None);
+		session.advance_presentation(applied + Duration::from_secs(5));
 		assert_eq!(
 			session.banner.as_ref().map(|banner| &banner.line),
 			Some(&BannerLine::Turn { actor: 0 }),
