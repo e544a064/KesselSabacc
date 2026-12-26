@@ -40,7 +40,6 @@ const HAND_HIT_HALF: [f32; 2] = [58.0, 80.0];
 #[derive(Default)]
 struct Outlines {
 	seats: [outline::Outline; 4],
-	hand: outline::Outline,
 	piles: [outline::Outline; 4],
 	discard_old: [outline::Outline; 2],
 	discard_drawn: outline::Outline,
@@ -69,8 +68,6 @@ impl Outlines {
 			};
 			self.seats[seat].animate(target, dt);
 		}
-		let hand_target = view.active == Some(view.you) && matches!(view.phase, ViewPhase::Turn);
-		self.hand.animate(hand_target, dt);
 		for (index, pile) in self.piles.iter_mut().enumerate() {
 			pile.animate(legal_pile(view, pile_source(index)), dt);
 		}
@@ -90,10 +87,6 @@ impl Outlines {
 
 	fn seat(&self, seat: usize) -> f32 {
 		self.seats[seat].strength()
-	}
-
-	fn hand(&self) -> f32 {
-		self.hand.strength()
 	}
 
 	fn pile(&self, index: usize) -> f32 {
@@ -769,7 +762,6 @@ impl TableScreen {
 
 		// My hand: face up, larger. Drawn cards sit outside their family until discarded.
 		if let Some(hand) = view.your_hand {
-			let hand_glow = self.outlines.hand();
 			let hand_size = layout.hand_card_size();
 			let discard_draw = match &view.phase {
 				ViewPhase::Discard { family, source }
@@ -812,9 +804,7 @@ impl TableScreen {
 					(if index == 0 { pop } else { 1.0 }) * (1.0 + 0.05 * hover)
 				);
 				let card_size = [hand_size[0] * grow, hand_size[1] * grow];
-				let outline_strength = (
-					(hand_glow + self.outlines.discard_old(family)).min(1.0)
-				);
+				let outline_strength = self.outlines.discard_old(family);
 				outline::draw(
 					shapes,
 					center,
