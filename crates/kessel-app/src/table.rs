@@ -29,6 +29,9 @@ use crate::session::TableSession;
 
 const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
+const PILE_HOVER_SECONDS: f32 = 0.2;
+const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
+const PILE_KINDS: [PileKind; 4] = [PileKind::Draw, PileKind::Discard, PileKind::Draw, PileKind::Discard];
 
 #[derive(Default)]
 pub struct SceneOut {
@@ -43,6 +46,8 @@ pub struct TableScreen {
 	show_rules: bool,
 	pick_selection: Vec<ShiftToken>,
 	last_token_clicked: Option<ShiftToken>,
+	pile_hover: [f32; 4],
+	hover_frame: Option<Instant>,
 }
 
 impl TableScreen {
@@ -54,6 +59,8 @@ impl TableScreen {
 			show_rules: false,
 			pick_selection: Vec::new(),
 			last_token_clicked: None,
+			pile_hover: [0.0; 4],
+			hover_frame: None,
 		}
 	}
 
@@ -81,15 +88,7 @@ impl TableScreen {
 		}
 		let layout = Layout::new(&view, [page, page_h]);
 
-		// 1. Scene shapes and the text that floats above them.
-		self.build_scene(out, &layout, &view, &seats, now);
-		let painter = ctx.layer_painter(egui::LayerId::new(
-			egui::Order::Background,
-			egui::Id::unique("table_scene_texts"),
-		));
-		paint_texts(&painter, &out.texts);
-
-		// 2. What kind of interaction is open right now?
+		// 1. What kind of interaction is open right now?
 		let connected = self.session.is_connected();
 		let phase = &view.phase;
 		let pick_modal = matches!(phase, ViewPhase::TokenPick) && !view.your_picked;
@@ -101,9 +100,29 @@ impl TableScreen {
 		);
 		let summary_modal = matches!(phase, ViewPhase::RoundEnd | ViewPhase::GameOver);
 		let modal_open = pick_modal || discard_modal || roll_modal || reveal_modal || summary_modal;
+		let overlays_open = modal_open || self.token_panel || self.show_rules;
+		let hover_allowed = connected && !overlays_open && !ctx.egui_wants_pointer_input();
+		let pointer = ctx.input(|input| input.pointer.hover_pos());
+		let hovered = if hover_allowed {
+			pointer.and_then(|pos| hovered_pile(&layout, &view, [pos.x, pos.y]))
+		} else {
+			None
+		};
+		self.advance_pile_hover(now, hovered);
+		if hovered.is_some() {
+			ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
+
+		// 2. Scene shapes and the text that floats above them.
+		self.build_scene(out, &layout, &view, &seats, now);
+		let painter = ctx.layer_painter(egui::LayerId::new(
+			egui::Order::Background,
+			egui::Id::unique("table_scene_texts"),
+		));
+		paint_texts(&painter, &out.texts);
 
 		// 3. Pile clicks (only when nothing else is in the way and we are online).
-		if connected && !modal_open && !self.token_panel && !self.show_rules {
+		if connected && !overlays_open {
 			self.handle_pile_click(ctx, &layout, &view);
 		}
 
@@ -131,6 +150,9 @@ impl TableScreen {
 		}
 		if summary_modal {
 			self.summary_window(ctx, &view, &seats, page);
+		}
+		if connected && !overlays_open {
+			self.pile_hover_callout(ctx, &layout, &view);
 		}
 	}
 
@@ -367,23 +389,30 @@ impl TableScreen {
 		}
 
 		// Center piles.
-		let families = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
-		let kinds = [PileKind::Draw, PileKind::Discard, PileKind::Draw, PileKind::Discard];
 		let names = ["SAND DECK", "SAND DISCARD", "BLOOD DECK", "BLOOD DISCARD"];
 		for (index, slot) in layout.piles.iter().enumerate() {
-			let family = families[index];
-			let kind = kinds[index];
-			let center = layout.map(slot.center);
-			let size = [layout.sc(slot.half[0] * 2.0), layout.sc(slot.half[1] * 2.0)];
-			let source = PileSource { family, kind };
-			let legal = (
-				view.legal_draw(source)
-				&& !matches!(
-					view.phase,
-					ViewPhase::TokenPick | ViewPhase::RoundEnd | ViewPhase::GameOver
-				)
-			);
-			let highlight = if legal { Some(GOLD.with_alpha(0.45 + 0.45 * pulse)) } else { None };
+			let family = PILE_FAMILIES[index];
+			let kind = PILE_KINDS[index];
+			let base_center = layout.map(slot.center);
+			let base_size = [layout.sc(slot.half[0] * 2.0), layout.sc(slot.half[1] * 2.0)];
+			let source = pile_source(index);
+			let hover = eased_hover(self.pile_hover[index]);
+			let center = [base_center[0], base_center[1] - layout.sc(8.0) * hover];
+			let grow = 1.0 + 0.05 * hover;
+			let size = [base_size[0] * grow, base_size[1] * grow];
+			let legal = legal_pile(view, source);
+			let highlight = if legal || hover > 0.001 {
+				let base = if legal { 0.45 + 0.45 * pulse } else { 0.0 };
+				Some(GOLD.with_alpha((base + (1.0 - base) * hover).clamp(0.0, 1.0)))
+			} else {
+				None
+			};
+			if hover > 0.001 {
+				shapes.push(Shape::rect(center, [
+					size[0] + layout.sc(16.0) * hover,
+					size[1] + layout.sc(16.0) * hover,
+				], layout.sc(12.0), GOLD.with_alpha(0.20 * hover)));
+			}
 			let pile = view.piles.family(family);
 			match kind {
 				PileKind::Draw => {
@@ -410,11 +439,11 @@ impl TableScreen {
 						empty_pile(shapes, texts, center, size, highlight, layout);
 					}
 					texts.push(SceneText::new([
-						center[0],
-						center[1] + size[1] * 0.5 + layout.sc(15.0),
+						base_center[0],
+						base_center[1] + base_size[1] * 0.5 + layout.sc(15.0),
 					], names[index], layout.font(10.5), TEXT_DIM, Align2::CENTER_CENTER));
 					texts.push(SceneText::new(
-						[center[0], center[1] + size[1] * 0.5 + layout.sc(29.0)],
+						[base_center[0], base_center[1] + base_size[1] * 0.5 + layout.sc(29.0)],
 						format!("{} cards", pile.draw_count),
 						layout.font(11.5),
 						if legal { GOLD } else { CREAM },
@@ -443,11 +472,11 @@ impl TableScreen {
 						empty_pile(shapes, texts, center, size, highlight, layout);
 					}
 					texts.push(SceneText::new([
-						center[0],
-						center[1] + size[1] * 0.5 + layout.sc(15.0),
+						base_center[0],
+						base_center[1] + base_size[1] * 0.5 + layout.sc(15.0),
 					], names[index], layout.font(10.5), TEXT_DIM, Align2::CENTER_CENTER));
 					texts.push(SceneText::new(
-						[center[0], center[1] + size[1] * 0.5 + layout.sc(29.0)],
+						[base_center[0], base_center[1] + base_size[1] * 0.5 + layout.sc(29.0)],
 						format!("{} card(s)", pile.discard_count),
 						layout.font(11.5),
 						if legal { GOLD } else { CREAM },
@@ -649,6 +678,60 @@ impl TableScreen {
 		}
 	}
 
+	fn advance_pile_hover(&mut self, now: Instant, hovered: Option<usize>) {
+		let dt = (
+			self
+			. hover_frame
+			. map(|previous| now.duration_since(previous).as_secs_f32().min(0.05))
+			. unwrap_or(0.0)
+		);
+		self.hover_frame = Some(now);
+		let step = dt / PILE_HOVER_SECONDS;
+		for (index, progress) in self.pile_hover.iter_mut().enumerate() {
+			let target = if hovered == Some(index) { 1.0 } else { 0.0 };
+			if *progress < target {
+				*progress = (*progress + step).min(target);
+			} else if *progress > target {
+				*progress = (*progress - step).max(target);
+			}
+		}
+	}
+
+	fn pile_hover_callout(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		for (index, progress) in self.pile_hover.iter().enumerate() {
+			let eased = eased_hover(*progress);
+			if eased <= 0.01 {
+				continue;
+			}
+			let slot = &layout.piles[index];
+			let center = layout.map(slot.center);
+			let anchor = [
+				center[0],
+				center[1] - layout.sc(slot.half[1]) - layout.sc(18.0) + layout.sc(6.0) * (1.0 - eased),
+			];
+			let font = layout.font(12.5).max(10.0);
+			let text = pile_hover_label(index, view.turn_free_draw);
+			let alpha = eased.clamp(0.0, 1.0);
+			let fill = Color32::from_rgba_unmultiplied(22, 26, 40, (245.0 * alpha) as u8);
+			let stroke = c32(GOLD.with_alpha(0.75 * alpha));
+			egui::Area::new(egui::Id::unique(("pile_hover_tip", index)))
+			. order(egui::Order::Tooltip)
+			. fixed_pos(egui::pos2(anchor[0], anchor[1]))
+			. pivot(Align2::CENTER_BOTTOM)
+			. interactable(false)
+			. show(ctx, |ui| {
+				egui::Frame::new()
+				. fill(fill)
+				. stroke(egui::Stroke::new(1.0, stroke))
+				. corner_radius(egui::CornerRadius::same(9))
+				. inner_margin(egui::Margin::symmetric(10, 5))
+				. show(ui, |ui| {
+					ui.label(RichText::new(text).size(font).color(c32(CREAM.with_alpha(alpha))));
+				});
+			});
+		}
+	}
+
 	fn handle_pile_click(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView) {
 		let click = ctx.input(|input| {
 			if input.pointer.primary_released() && !input.pointer.is_decidedly_dragging() {
@@ -664,13 +747,10 @@ impl TableScreen {
 			return;
 		}
 		let pos = [pos.x, pos.y];
-		let families = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
-		let kinds = [PileKind::Draw, PileKind::Discard, PileKind::Draw, PileKind::Discard];
 		for (index, slot) in layout.piles.iter().enumerate() {
-			let rect = BaseRect { center: slot.center, half: [slot.half[0] + 8.0, slot.half[1] + 10.0] };
-			if layout.hit(rect, pos) {
-				let source = PileSource { family: families[index], kind: kinds[index] };
-				if view.legal_draw(source) {
+			if layout.pile_hit(slot, pos) {
+				let source = pile_source(index);
+				if legal_pile(view, source) {
 					self.session.send(Action::Draw { source });
 				}
 				return;
@@ -1449,6 +1529,44 @@ impl Layout {
 		let center = self.map(rect.center);
 		(pos[0] - center[0]).abs() <= rect.half[0] * self.s
 		&& (pos[1] - center[1]).abs() <= rect.half[1] * self.s
+	}
+
+	fn pile_hit(&self, slot: &PileSlot, pos: [f32; 2]) -> bool {
+		let rect = BaseRect { center: slot.center, half: [slot.half[0] + 8.0, slot.half[1] + 10.0] };
+		self.hit(rect, pos)
+	}
+}
+
+fn pile_source(index: usize) -> PileSource {
+	PileSource { family: PILE_FAMILIES[index], kind: PILE_KINDS[index] }
+}
+
+fn legal_pile(view: &PlayerView, source: PileSource) -> bool {
+	view.legal_draw(source)
+	&& !matches!(view.phase, ViewPhase::TokenPick | ViewPhase::RoundEnd | ViewPhase::GameOver)
+}
+
+fn hovered_pile(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> Option<usize> {
+	for (index, slot) in layout.piles.iter().enumerate() {
+		if layout.pile_hit(slot, pointer) && legal_pile(view, pile_source(index)) {
+			return Some(index);
+		}
+	}
+	None
+}
+
+fn eased_hover(progress: f32) -> f32 {
+	let clamped = progress.clamp(0.0, 1.0);
+	clamped * clamped * (3.0 - 2.0 * clamped)
+}
+
+fn pile_hover_label(index: usize, free_draw: bool) -> String {
+	let family = if index < 2 { "Sand" } else { "Blood" };
+	let cost = if free_draw { "Free Draw" } else { "1 chip" };
+	if index % 2 == 0 {
+		format!("Click to draw from the {family} deck ({cost})")
+	} else {
+		format!("Click to take the top {family} discard ({cost})")
 	}
 }
 
