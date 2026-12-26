@@ -207,6 +207,17 @@ pub struct GameOutcome {
 	pub credits_pot: u32,
 }
 
+/// Public record of the latest shift token played, used to animate reveals and effects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenPlayEvent {
+	pub seq: u32,
+	pub actor: PlayerId,
+	pub token: ShiftToken,
+	pub target: Option<PlayerId>,
+	pub affected: Vec<PlayerId>,
+	pub prime_value: Option<u8>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FamilyPiles {
 	/// Face-down draw pile; the top card is the last element.
@@ -247,6 +258,8 @@ pub struct GameState {
 	/// Die value chosen for each seat's Sand/Blood Imposter at this round's reveal.
 	pub(crate) imposter_values: Vec<[Option<u8>; 2]>,
 	pub(crate) last_round: Option<RoundSummary>,
+	pub(crate) last_token_play: Option<TokenPlayEvent>,
+	pub(crate) token_play_seq: u32,
 	pub(crate) outcome: Option<GameOutcome>,
 	pub(crate) rng: Rng,
 }
@@ -284,6 +297,8 @@ impl GameState {
 			consecutive_stands: 0,
 			imposter_values: vec![[None, None]; seats],
 			last_round: None,
+			last_token_play: None,
+			token_play_seq: 0,
 			outcome: None,
 			rng: Rng::from_seed(seed),
 		})
@@ -439,6 +454,24 @@ impl GameState {
 		self.turn_token_played = true;
 	}
 
+	fn record_token_play(
+		&mut self,
+		actor: PlayerId,
+		token: ShiftToken,
+		target: Option<PlayerId>,
+		affected: Vec<PlayerId>,
+	) {
+		self.token_play_seq = self.token_play_seq.wrapping_add(1);
+		self.last_token_play = Some(TokenPlayEvent {
+			seq: self.token_play_seq,
+			actor,
+			token,
+			target,
+			affected,
+			prime_value: None,
+		});
+	}
+
 	fn is_valid_target(&self, actor: PlayerId, token: ShiftToken, target: PlayerId) -> bool {
 		if !token.requires_target() {
 			return false;
@@ -493,6 +526,7 @@ impl GameState {
 			self.consume_token(actor, token);
 			let dice = self.rng.roll_pair();
 			self.phase = Phase::TokenRoll { token, dice };
+			self.record_token_play(actor, token, None, Vec::new());
 			return Ok(());
 		}
 		if token.requires_target() {
@@ -503,8 +537,62 @@ impl GameState {
 		} else if target.is_some() {
 			return Err(RuleError::InvalidTarget);
 		}
+		let seats = self.players.len();
+		let actor_seat = actor as usize;
+		let event_target = match token {
+			ShiftToken::Embargo => self.next_active_after(actor),
+			_ => target,
+		};
+		let affected: Vec<PlayerId> = match token {
+			ShiftToken::FreeDraw
+			| ShiftToken::Refund
+			| ShiftToken::ExtraRefund
+			| ShiftToken::Immunity => vec![actor],
+			ShiftToken::GeneralTariff => (
+				(0..seats)
+				. filter(|seat| *seat != actor_seat && self.can_be_taxed(*seat))
+				. map(|seat| seat as PlayerId)
+				. collect()
+			),
+			ShiftToken::TargetTariff
+			| ShiftToken::TargetAudit
+			| ShiftToken::Exhaustion
+			| ShiftToken::DirectTransaction => target.into_iter().collect(),
+			ShiftToken::Embargo => (
+				event_target
+				. into_iter()
+				. filter(|next| !self.effects.immune[usize::from(*next)])
+				. collect()
+			),
+			ShiftToken::GeneralAudit => (
+				(0..seats)
+				. filter(|seat| (
+					*seat != actor_seat
+					&& self.can_be_taxed(*seat)
+					&& self.players[*seat].in_stand
+				))
+				. map(|seat| seat as PlayerId)
+				. collect()
+			),
+			ShiftToken::Embezzlement => (
+				(0..seats)
+				. filter(|seat| (
+					*seat != actor_seat
+					&& self.can_be_taxed(*seat)
+					&& self.players[*seat].hand_pot > 0
+				))
+				. map(|seat| seat as PlayerId)
+				. collect()
+			),
+			ShiftToken::Markdown
+			| ShiftToken::CookTheBooks
+			| ShiftToken::MajorFraud
+			| ShiftToken::PrimeSabacc => Vec::new(),
+		};
 		self.consume_token(actor, token);
-		self.apply_token_effect(actor, token, target)
+		self.apply_token_effect(actor, token, target)?;
+		self.record_token_play(actor, token, event_target, affected);
+		Ok(())
 	}
 
 	fn apply_token_effect(
@@ -747,6 +835,11 @@ impl GameState {
 			_ => return Err(RuleError::WrongPhase("choose one of the rolled dice")),
 		};
 		let value = *dice.get(die as usize).ok_or(RuleError::BadDieIndex)?;
+		if let Some(event) = &mut self.last_token_play {
+			if event.token == ShiftToken::PrimeSabacc && event.prime_value.is_none() {
+				event.prime_value = Some(value);
+			}
+		}
 		self.effects.prime_sabacc = Some(value);
 		self.phase = Phase::Turn;
 		Ok(())

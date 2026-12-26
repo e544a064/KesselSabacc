@@ -20,6 +20,7 @@ pub use game::PlayerId;
 pub use game::PlayerState;
 pub use game::RevealedPlayer;
 pub use game::RoundSummary;
+pub use game::TokenPlayEvent;
 pub use rank::HandEvaluation;
 pub use rank::HandKind;
 pub use rank::RankContext;

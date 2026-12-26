@@ -14,6 +14,7 @@ use crate::game::PileKind;
 use crate::game::PileSource;
 use crate::game::PlayerId;
 use crate::game::RoundSummary;
+use crate::game::TokenPlayEvent;
 use crate::rank::RankContext;
 use crate::token::ShiftToken;
 
@@ -118,6 +119,7 @@ pub struct PlayerView {
 	pub turn_free_draw: bool,
 	pub consecutive_stands: u8,
 	pub last_round: Option<RoundSummary>,
+	pub last_token_play: Option<TokenPlayEvent>,
 	pub outcome: Option<GameOutcome>,
 	/// Fully instantiated legal actions for `you` in this state.
 	pub legal: Vec<Action>,
@@ -228,6 +230,7 @@ impl GameState {
 			turn_free_draw: self.turn_free_draw,
 			consecutive_stands: self.consecutive_stands,
 			last_round: self.last_round.clone(),
+			last_token_play: self.last_token_play.clone(),
 			outcome: self.outcome.clone(),
 			legal: self.legal_actions(viewer),
 		})

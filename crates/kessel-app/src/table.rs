@@ -18,6 +18,7 @@ use kessel_core::PlayerId;
 use kessel_core::PlayerView;
 use kessel_core::RoundSummary;
 use kessel_core::ShiftToken;
+use kessel_core::TokenPlayEvent;
 use kessel_core::ViewPhase;
 use kessel_render::Color;
 use kessel_render::Shape;
@@ -32,6 +33,9 @@ const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
 const HOVER_SECONDS: f32 = 0.2;
 const CHIP_FLIGHT_SECONDS: f32 = 0.2;
+const TOKEN_REVEAL_SECONDS: f32 = 0.2;
+const TOKEN_HOLD_SECONDS: f32 = 0.22;
+const TOKEN_IMPACT_SECONDS: f32 = 0.38;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
 const HAND_CARD_BASE_SIZE: [f32; 2] = [112.0, 156.0];
@@ -174,6 +178,23 @@ struct ChipFlight {
 	started: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenFxAnchor {
+	Player(PlayerId),
+	Global,
+}
+
+struct TokenFx {
+	seq: u32,
+	token: ShiftToken,
+	actor: PlayerId,
+	destinations: Vec<TokenFxAnchor>,
+	started: Instant,
+	fly_started: Option<Instant>,
+	impact_started: Option<Instant>,
+	prime_pending: bool,
+}
+
 #[derive(Clone, Copy)]
 enum ChipTile {
 	Hand,
@@ -312,6 +333,10 @@ pub struct TableScreen {
 	chip_flights: Vec<ChipFlight>,
 	last_chip_state: Option<[(u8, u8); 4]>,
 	opponent_discard_watch: Option<OpponentDiscardWatch>,
+	seen_token_seq: u32,
+	token_fx: Option<TokenFx>,
+	token_impacts: [Option<Instant>; 4],
+	global_impact: Option<Instant>,
 }
 
 impl TableScreen {
@@ -334,6 +359,10 @@ impl TableScreen {
 			chip_flights: Vec::new(),
 			last_chip_state: None,
 			opponent_discard_watch: None,
+			seen_token_seq: 0,
+			token_fx: None,
+			token_impacts: [None; 4],
+			global_impact: None,
 		}
 	}
 
@@ -355,6 +384,7 @@ impl TableScreen {
 		let seats = self.session.seats.clone();
 		let paid = self.advance_chip_flights(now, &view);
 		self.advance_opponent_discards(now, &view, &paid);
+		self.advance_token_fx(now, &view);
 		let page = viewport[0].max(1.0);
 		let page_h = viewport[1].max(1.0);
 		if page < 520.0 || (page < 780.0 && page_h > page) {
@@ -632,7 +662,16 @@ impl TableScreen {
 			let active = self.outlines.seat(seat_index);
 			let metrics = PanelMetrics::from_seat(layout, slot.player).expect("opponent panel");
 			let panel_center = layout.map(metrics.center);
-			draw_panel_shell(shapes, layout, metrics, active, pulse, player.eliminated);
+			let impact = self.token_impact_strength(seat_index, now);
+			draw_panel_shell(
+				shapes,
+				layout,
+				metrics,
+				active,
+				active.max(impact),
+				pulse,
+				player.eliminated,
+			);
 			let name_color = if player.eliminated { TEXT_DIM } else { CREAM };
 			texts.push(SceneText::new(
 				layout.map(metrics.title_center()),
@@ -840,7 +879,16 @@ impl TableScreen {
 		let me = &view.players[my_seat];
 		let my_active = self.outlines.seat(my_seat);
 		let my_metrics = PanelMetrics::from_seat(layout, view.you).expect("my panel");
-		draw_panel_shell(shapes, layout, my_metrics, my_active, pulse, false);
+		let my_impact = self.token_impact_strength(my_seat, now);
+		draw_panel_shell(
+			shapes,
+			layout,
+			my_metrics,
+			my_active,
+			my_active.max(my_impact),
+			pulse,
+			false,
+		);
 		texts.push(SceneText::new(
 			layout.map(my_metrics.title_center()),
 			"You",
@@ -1060,6 +1108,102 @@ impl TableScreen {
 		for flight in &self.chip_flights {
 			draw_chip_flight(shapes, layout, now, flight);
 		}
+		if let Some(fx) = &self.token_fx {
+			draw_token_fx(shapes, texts, layout, now, fx);
+		}
+		if let Some(started) = self.global_impact {
+			draw_global_impact(shapes, layout, now, started);
+		}
+	}
+
+	fn advance_token_fx(&mut self, now: Instant, view: &PlayerView) {
+		if let Some(event) = &view.last_token_play {
+			if event.seq != self.seen_token_seq {
+				self.seen_token_seq = event.seq;
+				if event.actor != view.you {
+					self.token_fx = Some(TokenFx {
+						seq: event.seq,
+						token: event.token,
+						actor: event.actor,
+						destinations: token_fx_destinations(event),
+						started: now,
+						fly_started: None,
+						impact_started: None,
+						prime_pending: (
+							event.token == ShiftToken::PrimeSabacc && event.prime_value.is_none()
+						),
+					});
+				}
+			} else if let Some(fx) = &mut self.token_fx {
+				if fx.seq == event.seq && fx.prime_pending && event.prime_value.is_some() {
+					fx.prime_pending = false;
+					fx.fly_started = Some(now);
+				}
+			}
+		}
+		let mut launched: Vec<TokenFxAnchor> = Vec::new();
+		if let Some(fx) = &mut self.token_fx {
+			if fx.fly_started.is_none() && !fx.prime_pending {
+				let hold = TOKEN_REVEAL_SECONDS + TOKEN_HOLD_SECONDS;
+				if now.duration_since(fx.started).as_secs_f32() >= hold {
+					fx.fly_started = Some(now);
+				}
+			}
+			if let Some(fly_started) = fx.fly_started {
+				let arrived = (
+					fx.impact_started.is_none()
+					&& now.duration_since(fly_started).as_secs_f32() >= outline::OUTLINE_SECONDS
+				);
+				if arrived {
+					fx.impact_started = Some(now);
+					launched = fx.destinations.clone();
+				}
+			}
+		}
+		for destination in launched {
+			match destination {
+				TokenFxAnchor::Player(seat) => {
+					self.token_impacts[usize::from(seat).min(3)] = Some(now);
+				}
+				TokenFxAnchor::Global => {
+					self.global_impact = Some(now);
+				}
+			}
+		}
+		let finished = (
+			self
+			. token_fx
+			. as_ref()
+			. and_then(|fx| fx.impact_started)
+			. map(|started| now.duration_since(started).as_secs_f32() >= TOKEN_IMPACT_SECONDS)
+			. unwrap_or(false)
+		);
+		if finished {
+			self.token_fx = None;
+		}
+		for impact in &mut self.token_impacts {
+			if let Some(started) = impact {
+				if now.duration_since(*started).as_secs_f32() >= TOKEN_IMPACT_SECONDS {
+					*impact = None;
+				}
+			}
+		}
+		if let Some(started) = self.global_impact {
+			if now.duration_since(started).as_secs_f32() >= TOKEN_IMPACT_SECONDS {
+				self.global_impact = None;
+			}
+		}
+	}
+
+	fn token_impact_strength(&self, seat: usize, now: Instant) -> f32 {
+		self
+		. token_impacts[seat.min(3)]
+		. map(|started| {
+			let elapsed = now.duration_since(started).as_secs_f32();
+			let progress = (elapsed / TOKEN_IMPACT_SECONDS).clamp(0.0, 1.0);
+			(1.0 - outline::smoothstep(progress)) * 0.9
+		})
+		. unwrap_or(0.0)
 	}
 
 	fn advance_pile_hover(&mut self, now: Instant, hovered: Option<usize>) {
@@ -2160,13 +2304,14 @@ fn draw_panel_shell(
 	layout: &Layout,
 	metrics: PanelMetrics,
 	active: f32,
+	outline_strength: f32,
 	pulse: f32,
 	dimmed: bool,
 ) {
 	let center = layout.map(metrics.center);
 	let half = [layout.sc(metrics.half[0]), layout.sc(metrics.half[1])];
 	let size = [half[0] * 2.0, half[1] * 2.0];
-	outline::draw(shapes, center, size, layout.sc(16.0), active, pulse, layout.s);
+	outline::draw(shapes, center, size, layout.sc(16.0), outline_strength, pulse, layout.s);
 	let base_alpha = if dimmed { 0.45 } else { 0.92 };
 	shapes.push(Shape::rect(center, size, layout.sc(16.0), PANEL.with_alpha(base_alpha)));
 	if active > 0.001 {
@@ -2310,6 +2455,183 @@ fn draw_chip_flight(shapes: &mut Vec<Shape>, layout: &Layout, now: Instant, flig
 		from[1] + (to[1] - from[1]) * eased - layout.sc(12.0) * (PI * eased).sin(),
 	];
 	draw_chip_stack(shapes, center, 1, layout.sc(7.5), 1.0, GOLD);
+}
+
+fn token_fx_destinations(event: &TokenPlayEvent) -> Vec<TokenFxAnchor> {
+	match event.token {
+		ShiftToken::FreeDraw
+		| ShiftToken::Refund
+		| ShiftToken::ExtraRefund
+		| ShiftToken::Immunity => vec![TokenFxAnchor::Player(event.actor)],
+		ShiftToken::TargetTariff
+		| ShiftToken::TargetAudit
+		| ShiftToken::Exhaustion
+		| ShiftToken::DirectTransaction
+		| ShiftToken::Embargo => (
+			event
+			. target
+			. map(TokenFxAnchor::Player)
+			. into_iter()
+			. collect()
+		),
+		ShiftToken::GeneralTariff
+		| ShiftToken::GeneralAudit
+		| ShiftToken::Embezzlement => (
+			event
+			. affected
+			. iter()
+			. copied()
+			. map(TokenFxAnchor::Player)
+			. collect()
+		),
+		ShiftToken::Markdown
+		| ShiftToken::CookTheBooks
+		| ShiftToken::MajorFraud
+		| ShiftToken::PrimeSabacc => vec![TokenFxAnchor::Global],
+	}
+}
+
+fn token_fx_global_anchor(layout: &Layout) -> [f32; 2] {
+	layout.map([500.0, 22.0])
+}
+
+fn token_fx_anchor(layout: &Layout, anchor: TokenFxAnchor) -> Option<[f32; 2]> {
+	match anchor {
+		TokenFxAnchor::Player(seat) => {
+			let metrics = PanelMetrics::from_seat(layout, seat)?;
+			Some(layout.map(metrics.center))
+		}
+		TokenFxAnchor::Global => Some(token_fx_global_anchor(layout)),
+	}
+}
+
+fn token_reveal_anchor(layout: &Layout, actor: PlayerId) -> Option<[f32; 2]> {
+	let metrics = PanelMetrics::from_seat(layout, actor)?;
+	let center = layout.map(metrics.center);
+	Some([center[0], center[1] + layout.sc(metrics.half[1]) + layout.sc(30.0)])
+}
+
+fn token_reveal_badge_center(layout: &Layout, reveal_center: [f32; 2], scale: f32) -> [f32; 2] {
+	[reveal_center[0], reveal_center[1] - layout.sc(8.0) * scale]
+}
+
+fn draw_token_reveal_plate(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	center: [f32; 2],
+	token: ShiftToken,
+	alpha: f32,
+	scale: f32,
+) {
+	if alpha <= 0.001 {
+		return;
+	}
+	let name = token.name();
+	let font = layout.font(11.0) * scale;
+	let text_width = name.chars().count() as f32 * font * 0.56;
+	let plate_width = text_width.max(layout.sc(36.0) * scale) + layout.sc(14.0) * scale;
+	let plate_height = layout.sc(48.0) * scale;
+	shapes.push(Shape::rect(
+		center,
+		[plate_width + 2.0, plate_height + 2.0],
+		layout.sc(10.0) * scale,
+		GOLD_DIM.with_alpha(0.45 * alpha),
+	));
+	shapes.push(Shape::rect(
+		center,
+		[plate_width, plate_height],
+		layout.sc(9.0) * scale,
+		Color::rgba(0.055, 0.07, 0.11, 0.94 * alpha),
+	));
+	texts.push(SceneText::new(
+		[center[0], center[1] + layout.sc(16.0) * scale],
+		name,
+		font,
+		CREAM.with_alpha(alpha),
+		Align2::CENTER_CENTER,
+	));
+}
+
+fn draw_token_fx(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	now: Instant,
+	fx: &TokenFx,
+) {
+	let Some(reveal_center) = token_reveal_anchor(layout, fx.actor) else {
+		return;
+	};
+	let elapsed = now.duration_since(fx.started).as_secs_f32();
+	let badge_font = layout.font(8.0).max(7.0);
+	if let Some(fly_started) = fx.fly_started {
+		let fly_elapsed = now.duration_since(fly_started).as_secs_f32();
+		let fly = (fly_elapsed / outline::OUTLINE_SECONDS).clamp(0.0, 1.0);
+		let eased = outline::smoothstep(fly);
+		let plate_alpha = (1.0 - outline::smoothstep((fly * 4.0).min(1.0))).clamp(0.0, 1.0);
+		draw_token_reveal_plate(shapes, texts, layout, reveal_center, fx.token, plate_alpha, 1.0);
+		let start = token_reveal_badge_center(layout, reveal_center, 1.0);
+		let targets: Vec<[f32; 2]> = (
+			fx
+			. destinations
+			. iter()
+			. filter_map(|destination| token_fx_anchor(layout, *destination))
+			. collect()
+		);
+		if targets.is_empty() {
+			draw_token_badge(
+				shapes,
+				texts,
+				start,
+				layout.sc(13.0),
+				fx.token,
+				1.0 - eased,
+				badge_font,
+			);
+			return;
+		}
+		let fade = (
+			1.0 - outline::smoothstep(((fly - 0.78) / 0.22).clamp(0.0, 1.0))
+		);
+		for target in targets {
+			let center = [
+				start[0] + (target[0] - start[0]) * eased,
+				start[1] + (target[1] - start[1]) * eased
+					- layout.sc(16.0) * (PI * eased).sin(),
+			];
+			let radius = layout.sc(13.0) * (1.0 - 0.2 * eased);
+			draw_token_badge(shapes, texts, center, radius, fx.token, fade, badge_font);
+		}
+	} else {
+		let reveal = (elapsed / TOKEN_REVEAL_SECONDS).clamp(0.0, 1.0);
+		let eased = outline::smoothstep(reveal);
+		let scale = 0.7 + 0.3 * eased;
+		let alpha = eased.max(0.001);
+		draw_token_reveal_plate(shapes, texts, layout, reveal_center, fx.token, alpha, scale);
+		let badge_center = token_reveal_badge_center(layout, reveal_center, scale);
+		draw_token_badge(
+			shapes,
+			texts,
+			badge_center,
+			layout.sc(13.0) * scale,
+			fx.token,
+			alpha,
+			badge_font,
+		);
+	}
+}
+
+fn draw_global_impact(shapes: &mut Vec<Shape>, layout: &Layout, now: Instant, started: Instant) {
+	let elapsed = now.duration_since(started).as_secs_f32();
+	let progress = (elapsed / TOKEN_IMPACT_SECONDS).clamp(0.0, 1.0);
+	let alpha = (1.0 - outline::smoothstep(progress)) * 0.55;
+	if alpha <= 0.001 {
+		return;
+	}
+	let center = token_fx_global_anchor(layout);
+	let radius = layout.sc(18.0 + 22.0 * progress);
+	shapes.push(Shape::ellipse(center, [radius, radius * 0.62], GOLD.with_alpha(alpha)));
 }
 
 fn opponent_panel_center(layout: &Layout, seat: PlayerId) -> Option<[f32; 2]> {

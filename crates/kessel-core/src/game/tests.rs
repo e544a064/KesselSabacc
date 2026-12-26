@@ -722,6 +722,46 @@ fn prime_sabacc_rolls_then_promotes_the_chosen_pair() {
 }
 
 #[test]
+fn token_play_events_record_target_affected_and_prime_value() {
+	let mut state = custom(2, 6, &[
+		[ShiftToken::Immunity, ShiftToken::TargetTariff, ShiftToken::PrimeSabacc],
+		[ShiftToken::ExtraRefund, ShiftToken::Refund, ShiftToken::FreeDraw],
+	]);
+	set_turn(&mut state, 0);
+	state.apply(0, Action::PlayToken { token: ShiftToken::Immunity, target: None }).expect("immunity");
+	let event = state.view_for(1).expect("view").last_token_play.expect("event");
+	assert_eq!(event.seq, 1);
+	assert_eq!(event.actor, 0);
+	assert_eq!(event.token, ShiftToken::Immunity);
+	assert_eq!(event.target, None);
+	assert_eq!(event.affected, vec![0]);
+
+	set_turn(&mut state, 0);
+	state
+	. apply(0, Action::PlayToken { token: ShiftToken::TargetTariff, target: Some(1) })
+	. expect("target tariff");
+	let event = state.last_token_play.clone().expect("event");
+	assert_eq!(event.seq, 2);
+	assert_eq!(event.token, ShiftToken::TargetTariff);
+	assert_eq!(event.target, Some(1));
+	assert_eq!(event.affected, vec![1]);
+
+	set_turn(&mut state, 0);
+	state
+	. apply(0, Action::PlayToken { token: ShiftToken::PrimeSabacc, target: None })
+	. expect("prime sabacc");
+	let event = state.last_token_play.clone().expect("event");
+	assert_eq!(event.seq, 3);
+	assert_eq!(event.token, ShiftToken::PrimeSabacc);
+	assert_eq!(event.affected, Vec::<PlayerId>::new());
+	assert_eq!(event.prime_value, None);
+	state.apply(0, Action::ChooseDie { die: 0 }).expect("choose die");
+	let event = state.last_token_play.clone().expect("event");
+	assert!(event.prime_value.is_some(), "die choice fills the same event");
+	assert_eq!(event.seq, 3);
+}
+
+#[test]
 fn major_fraud_sets_imposters_to_six_without_dice() {
 	let mut state = custom(2, 6, &[
 		[ShiftToken::MajorFraud, ShiftToken::FreeDraw, ShiftToken::Refund],
