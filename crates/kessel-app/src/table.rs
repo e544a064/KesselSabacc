@@ -388,8 +388,15 @@ impl TableScreen {
 		}
 	}
 
-	pub fn render(&mut self, ctx: &Context, out: &mut SceneOut, viewport: [f32; 2]) {
+	pub fn render(
+		&mut self,
+		ctx: &Context,
+		out: &mut SceneOut,
+		viewport: [f32; 2],
+		card_style: &mut CardStyle,
+	) {
 		let now = Instant::now();
+		let style = *card_style;
 		let banner_seq = self.session.banner.as_ref().map(|banner| banner.seq);
 		if let Some(seq) = banner_seq {
 			if seq != self.seen_banner_seq {
@@ -548,7 +555,7 @@ impl TableScreen {
 		}
 
 		// 2. Scene shapes and the text that floats above them.
-		self.build_scene(out, &layout, &view, &seats, now);
+		self.build_scene(out, &layout, &view, &seats, now, style);
 		let painter = ctx.layer_painter(egui::LayerId::new(
 			egui::Order::Background,
 			egui::Id::unique("table_scene_texts"),
@@ -564,7 +571,7 @@ impl TableScreen {
 		}
 
 		// 4. HUD and overlays.
-		self.top_bar(ctx, &layout, &view);
+		self.top_bar(ctx, &layout, &view, card_style);
 		self.effects_strip(ctx, &layout, &view);
 		self.action_banner(ctx, &layout, &view, &seats, now);
 		self.action_area(ctx, &layout, &view, &seats);
@@ -662,6 +669,7 @@ impl TableScreen {
 		view: &PlayerView,
 		seats: &[SeatDisplay],
 		now: Instant,
+		style: CardStyle,
 	) {
 		let shapes = &mut out.shapes;
 		let texts = &mut out.texts;
@@ -775,7 +783,18 @@ impl TableScreen {
 				let back = Card::new(family, CardKind::Number(1));
 				let face = card_face.map(|hand| hand[index]).or(Some(back));
 				let squash = if revealed_phase && card_face.is_some() { flip_squash } else { 1.0 };
-				draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, squash, ui_scale);
+				draw_card(
+					shapes,
+					texts,
+					[cx, cy],
+					card_size,
+					face,
+					face_up,
+					1.0,
+					squash,
+					ui_scale,
+					style,
+				);
 			}
 			let draw_pending = (
 				self
@@ -792,7 +811,18 @@ impl TableScreen {
 						(PileKind::Discard, Some(card)) => (Some(card), true),
 						_ => (Some(Card::new(watch.family, CardKind::Number(1))), false),
 					};
-					draw_card(shapes, texts, [cx, cy], card_size, face, face_up, 1.0, 1.0, ui_scale);
+					draw_card(
+						shapes,
+						texts,
+						[cx, cy],
+						card_size,
+						face,
+						face_up,
+						1.0,
+						1.0,
+						ui_scale,
+						style,
+					);
 				}
 			}
 
@@ -886,6 +916,7 @@ impl TableScreen {
 							1.0,
 							1.0,
 							ui_scale,
+							style,
 						);
 					} else {
 						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
@@ -927,6 +958,7 @@ impl TableScreen {
 							1.0,
 							1.0,
 							ui_scale,
+							style,
 						);
 					} else {
 						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
@@ -1066,6 +1098,7 @@ impl TableScreen {
 					1.0,
 					1.0,
 					ui_scale,
+					style,
 				);
 			}
 			if let Some((family, _source, drawn)) = discard_draw {
@@ -1106,6 +1139,7 @@ impl TableScreen {
 						1.0,
 						1.0,
 						ui_scale,
+						style,
 					);
 				}
 			}
@@ -1187,7 +1221,17 @@ impl TableScreen {
 		}
 
 		for flight in &self.card_flights {
-			draw_card_flight(shapes, texts, layout, &self.outlines, pulse, ui_scale, now, flight);
+			draw_card_flight(
+				shapes,
+				texts,
+				layout,
+				&self.outlines,
+				pulse,
+				ui_scale,
+				now,
+				flight,
+				style,
+			);
 		}
 		for flight in &self.chip_flights {
 			draw_chip_flight(shapes, layout, now, flight);
@@ -1592,7 +1636,7 @@ impl TableScreen {
 
 	// ---- HUD ---------------------------------------------------------------------
 
-	fn top_bar(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+	fn top_bar(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView, card_style: &mut CardStyle) {
 		let s = layout.s;
 		let phase_text = match &view.phase {
 			ViewPhase::TokenPick => "TOKEN DRAFT".to_string(),
@@ -1633,6 +1677,16 @@ impl TableScreen {
 		. anchor(Align2::RIGHT_TOP, [-10.0 * s, 8.0 * s])
 		. show(ctx, |ui| {
 			ui.horizontal(|ui| {
+				let style_label = match *card_style {
+					CardStyle::Reference => "Cards: Reference",
+					CardStyle::Legible => "Cards: Legible",
+				};
+				if ui.add(button_text(style_label, button_font)).clicked() {
+					*card_style = match *card_style {
+						CardStyle::Reference => CardStyle::Legible,
+						CardStyle::Legible => CardStyle::Reference,
+					};
+				}
 				if ui.add(button_text("Rules", button_font)).clicked() {
 					self.show_rules = !self.show_rules;
 					self.token_panel = false;
@@ -2833,6 +2887,7 @@ fn draw_card_flight(
 	ui_scale: f32,
 	now: Instant,
 	flight: &CardFlight,
+	style: CardStyle,
 ) {
 	let progress = flight.progress(now);
 	if progress >= 1.0 {
@@ -2884,6 +2939,7 @@ fn draw_card_flight(
 			fade * face_up,
 			1.0,
 			ui_scale,
+			style,
 		);
 	}
 	if face_up < 0.999 {
@@ -2897,6 +2953,7 @@ fn draw_card_flight(
 			fade * (1.0 - face_up),
 			1.0,
 			ui_scale,
+			style,
 		);
 	}
 }

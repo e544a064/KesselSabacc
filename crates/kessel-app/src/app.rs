@@ -50,6 +50,7 @@ pub struct App {
 	display_name: String,
 	prefs: Option<PathBuf>,
 	prefs_dirty: bool,
+	card_style: CardStyle,
 	gfx: Option<Gfx>,
 	screen: Screen,
 	toast: Option<(String, Instant)>,
@@ -200,6 +201,20 @@ impl Gfx {
 	}
 }
 
+fn parse_prefs(text: &str) -> (String, CardStyle) {
+	let mut lines = text.lines();
+	let name = lines.next().unwrap_or("").trim().chars().take(20).collect();
+	let mut style = CardStyle::Reference;
+	for line in lines {
+		if let Some(value) = line.trim().strip_prefix("cards=") {
+			if value.eq_ignore_ascii_case("legible") {
+				style = CardStyle::Legible;
+			}
+		}
+	}
+	(name, style)
+}
+
 impl App {
 	pub fn new(data_dir_override: Option<PathBuf>) -> App {
 		let runtime = (
@@ -210,7 +225,7 @@ impl App {
 			. expect("tokio runtime")
 		);
 		let directory = crate::paths::default_data_directory(data_dir_override);
-		let (identity, prefs_path, initial_name, prefs_error) = match directory {
+		let (identity, prefs_path, initial_name, initial_style, prefs_error) = match directory {
 			Some(dir) => {
 				let (identity, identity_error) = match load_or_create_identity(&dir) {
 					Ok(identity) => (identity, None),
@@ -223,17 +238,18 @@ impl App {
 					),
 				};
 				let prefs = dir.join("prefs.txt");
-				let name = (
+				let (name, style) = (
 					std::fs::read_to_string(&prefs)
-					. map(|text| text.trim().chars().take(20).collect::<String>())
-					. unwrap_or_default()
+					. map(|text| parse_prefs(&text))
+					. unwrap_or_else(|_| (String::new(), CardStyle::Reference))
 				);
-				(identity, Some(prefs), name, identity_error)
+				(identity, Some(prefs), name, style, identity_error)
 			}
 			None => (
 				SecretKey::generate(),
 				None,
 				String::new(),
+				CardStyle::Reference,
 				Some("No data directory available; your identity lasts for this session only.".to_string()),
 			),
 		};
@@ -244,6 +260,7 @@ impl App {
 			display_name,
 			prefs: prefs_path,
 			prefs_dirty: false,
+			card_style: initial_style,
 			gfx: None,
 			screen: Screen::Menu,
 			toast: prefs_error.map(|text| (text, Instant::now())),
@@ -271,7 +288,11 @@ impl App {
 			if let Some(parent) = path.parent() {
 				let _ = std::fs::create_dir_all(parent);
 			}
-			let _ = std::fs::write(path, format!("{}\n", self.display_name));
+			let style = match self.card_style {
+				CardStyle::Reference => "reference",
+				CardStyle::Legible => "legible",
+			};
+			let _ = std::fs::write(path, format!("{}\ncards={}\n", self.display_name, style));
 		}
 	}
 
@@ -606,12 +627,20 @@ impl App {
 		let display_name = self.display_name.clone();
 		let mut next_screen: Option<Screen> = None;
 		let mut toast: Option<String> = None;
+		let style_before = self.card_style;
 		self.save_name_if_dirty();
 
 		match &mut self.screen {
 			Screen::Menu => {
 				let mut go: Option<Screen> = None;
-				menu_screen(root, viewport, &mut self.display_name, &mut self.prefs_dirty, &mut go);
+				menu_screen(
+					root,
+					viewport,
+					&mut self.display_name,
+					&mut self.prefs_dirty,
+					&mut self.card_style,
+					&mut go,
+				);
 				next_screen = go;
 			}
 			Screen::SoloSetup(setup) => {
@@ -692,10 +721,14 @@ impl App {
 				}
 			}
 			Screen::Table(table) => {
-				table.render(&ctx, out, viewport);
+				table.render(&ctx, out, viewport, &mut self.card_style);
 			}
 		}
 
+		if self.card_style != style_before {
+			self.prefs_dirty = true;
+		}
+		self.save_name_if_dirty();
 		if let Some(screen) = next_screen {
 			self.screen = screen;
 		}
@@ -825,6 +858,7 @@ fn menu_screen(
 	viewport: [f32; 2],
 	display_name: &mut String,
 	prefs_dirty: &mut bool,
+	card_style: &mut CardStyle,
 	go: &mut Option<Screen>,
 ) {
 	let (w, h) = (viewport[0], viewport[1]);
@@ -910,6 +944,27 @@ fn menu_screen(
 									),
 								)
 							);
+						}
+						ui.add_space(if compact { 4.0 } else { 6.0 });
+						let style_label = match *card_style {
+							CardStyle::Reference => "Cards: Reference design",
+							CardStyle::Legible => "Cards: More legible",
+						};
+						if (
+							ui
+							. add(
+								egui::Button::new(
+									RichText::new(style_label).size(font * 0.92).color(c32(GOLD)),
+								)
+								. min_size(egui::vec2(width, height)),
+							)
+							. clicked()
+						) {
+							*card_style = match *card_style {
+								CardStyle::Reference => CardStyle::Legible,
+								CardStyle::Legible => CardStyle::Reference,
+							};
+							*prefs_dirty = true;
 						}
 						if !compact {
 							ui.add_space(12.0);
@@ -1434,6 +1489,28 @@ fn load_or_create_identity(dir: &Path) -> Result<SecretKey> {
 		let key = SecretKey::generate();
 		std::fs::write(&path, key.to_bytes()).context("write identity")?;
 		Ok(key)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn prefs_parse_card_style_and_keep_old_name_only_files() {
+		assert_eq!(parse_prefs("Alice\n"), ("Alice".to_string(), CardStyle::Reference));
+		assert_eq!(
+			parse_prefs("Bob\ncards=legible\n"),
+			("Bob".to_string(), CardStyle::Legible),
+		);
+		assert_eq!(
+			parse_prefs("  Carol  \ncards=reference\n"),
+			("Carol".to_string(), CardStyle::Reference),
+		);
+		assert_eq!(
+			parse_prefs("Dan\ncards=unknown\n"),
+			("Dan".to_string(), CardStyle::Reference),
+		);
 	}
 }
 

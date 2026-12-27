@@ -33,6 +33,14 @@ const CARD_BORDER_HALF: f32 = 0.0510;
 const CARD_BODY_X: f32 = 0.839;
 const CARD_BODY_Y: f32 = 0.7863;
 const CARD_BODY_RADIUS_HALF: f32 = 0.102;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CardStyle {
+	#[default]
+	Reference,
+	Legible,
+}
+
 const CARD_PAPER: Color = Color::rgb(0.855, 0.859, 0.827);
 const CARD_SAND: Color = Color::rgb(0.792, 0.600, 0.329);
 const CARD_BLOOD: Color = Color::rgb(0.596, 0.310, 0.235);
@@ -138,6 +146,7 @@ fn draw_card_digit(
 	value: u8,
 	color: Color,
 	flipped: bool,
+	gy: f32,
 ) {
 	let gw = card_w * 0.077;
 	let gh = card_h * 0.057;
@@ -146,7 +155,6 @@ fn draw_card_digit(
 	let radius = card_w * 0.005;
 	let gap = card_w * 0.0115;
 	let flip = if flipped { -1.0 } else { 1.0 };
-	let gy = -card_h * 0.002;
 	let row = gh * 0.5 - th * 0.5;
 	let left_stem = -gw * 0.5 + tv * 0.5;
 	let right_stem = gw * 0.5 - tv * 0.5;
@@ -253,12 +261,13 @@ pub fn draw_card(
 	alpha: f32,
 	squash: f32,
 	ui_scale: f32,
+	style: CardStyle,
 ) {
 	if alpha <= 0.01 || squash.abs() <= 0.02 {
 		return;
 	}
 	push_card_shadow(out, center, size, alpha, squash);
-	draw_card_body(out, texts, center, size, face, face_up, alpha, squash, ui_scale);
+	draw_card_body(out, texts, center, size, face, face_up, alpha, squash, ui_scale, style);
 }
 
 pub fn draw_card_shadow(out: &mut Vec<Shape>, center: [f32; 2], size: [f32; 2], alpha: f32) {
@@ -294,6 +303,7 @@ pub fn draw_card_body(
 	alpha: f32,
 	squash: f32,
 	ui_scale: f32,
+	style: CardStyle,
 ) {
 	let _ = (texts, ui_scale);
 	if alpha <= 0.01 || squash.abs() <= 0.02 {
@@ -400,7 +410,53 @@ pub fn draw_card_body(
 		field,
 		true,
 	);
-	draw_card_symbol(out, [center[0], center[1]], w, h, card, accent, field);
+	draw_card_center(out, [center[0], center[1]], w, h, card, accent, field, style);
+}
+
+fn draw_card_center(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	w: f32,
+	h: f32,
+	card: Card,
+	accent: Color,
+	field: Color,
+	style: CardStyle,
+) {
+	if style == CardStyle::Legible {
+		if let CardKind::Number(value) = card.kind {
+			let body_w = w * CARD_BODY_X;
+			let column = body_w / 3.0;
+			let number_x = center[0] - body_w / 6.0;
+			let available_w = column * 2.0 * 0.86;
+			let scale = (
+				available_w / (w * 0.077)
+			).min(h * 0.46 / (h * 0.057));
+			draw_card_digit(
+				out,
+				[number_x, center[1]],
+				w * scale,
+				h * scale,
+				value,
+				accent,
+				false,
+				0.0,
+			);
+			let symbol_x = center[0] + body_w / 3.0;
+			let symbol_scale = (column * 0.85 / (w * 0.457)).min(0.62);
+			draw_card_symbol(
+				out,
+				[symbol_x, center[1]],
+				w * symbol_scale,
+				h * symbol_scale,
+				card,
+				accent,
+				field,
+			);
+			return;
+		}
+	}
+	draw_card_symbol(out, center, w, h, card, accent, field);
 }
 
 fn rounded_hex_left_x(half: [f32; 2], radius: f32, top_half: f32, y_rel: f32) -> f32 {
@@ -469,7 +525,7 @@ fn draw_card_glyph(
 ) {
 	match card.kind {
 		CardKind::Number(value) => {
-			draw_card_digit(out, center, w, h, value, color, flipped);
+			draw_card_digit(out, center, w, h, value, color, flipped, -h * 0.002);
 		}
 		CardKind::Imposter => {
 			let direction = if flipped { -1.0 } else { 1.0 };
