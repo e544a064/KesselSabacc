@@ -1,6 +1,8 @@
 use kessel_render::Shape;
 
 use crate::art::GOLD;
+use crate::art::card_geometry;
+use crate::art::push_card_silhouette;
 
 pub const OUTLINE_SECONDS: f32 = 0.28;
 const OUTLINE_PAD: f32 = 6.0;
@@ -39,8 +41,17 @@ fn advance_toward(current: f32, target: f32, step: f32) -> f32 {
 	}
 }
 
-/// Draws the single shared outline glow behind an object.
-pub fn draw(
+fn halo(strength: f32, pulse: f32, scale: f32) -> Option<(f32, kessel_render::Color)> {
+	if strength <= 0.001 {
+		return None;
+	}
+	let pad = OUTLINE_PAD * scale * strength;
+	let alpha = ((OUTLINE_BASE_ALPHA + OUTLINE_PULSE_ALPHA * pulse) * strength).clamp(0.0, 0.95);
+	Some((pad, GOLD.with_alpha(alpha)))
+}
+
+/// Draws the shared outline halo behind a rounded-rectangle object.
+pub fn draw_rounded(
 	shapes: &mut Vec<Shape>,
 	center: [f32; 2],
 	size: [f32; 2],
@@ -49,15 +60,29 @@ pub fn draw(
 	pulse: f32,
 	scale: f32,
 ) {
-	if strength <= 0.001 {
+	let Some((pad, color)) = halo(strength, pulse, scale) else {
 		return;
-	}
-	let pad = OUTLINE_PAD * scale * strength;
-	let alpha = ((OUTLINE_BASE_ALPHA + OUTLINE_PULSE_ALPHA * pulse) * strength).clamp(0.0, 0.95);
+	};
 	shapes.push(Shape::rect(
 		center,
 		[size[0] + pad, size[1] + pad],
 		radius + pad * 0.5,
-		GOLD.with_alpha(alpha),
+		color,
 	));
+}
+
+/// Draws the shared outline halo behind a card, following its rounded-hex silhouette.
+pub fn draw_card(
+	shapes: &mut Vec<Shape>,
+	center: [f32; 2],
+	size: [f32; 2],
+	strength: f32,
+	pulse: f32,
+	scale: f32,
+) {
+	let Some((pad, color)) = halo(strength, pulse, scale) else {
+		return;
+	};
+	let geometry = card_geometry(size);
+	push_card_silhouette(shapes, center, geometry, pad * 0.5, color);
 }

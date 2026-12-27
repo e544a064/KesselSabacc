@@ -857,18 +857,26 @@ impl TableScreen {
 			let size = [base_size[0] * grow, base_size[1] * grow];
 			let legal = self.outlines.pile(index);
 			let count_color = CREAM.mix(GOLD, legal);
-			outline::draw(shapes, center, size, size[0] * 0.09, legal, pulse, layout.s);
+			let shadow_alpha = (1.0 - legal).clamp(0.0, 1.0);
 			let pile = view.piles.family(family);
 			match kind {
 				PileKind::Draw => {
 					if pile.draw_count > 0 {
 						// A second offset card underneath hints at a stack.
-						shapes.push(Shape::rect([
-							center[0] + layout.sc(4.0),
-							center[1] + layout.sc(4.0),
-						], [size[0], size[1]], layout.sc(7.0), Color::rgba(0.0, 0.0, 0.0, 0.4)));
+						if shadow_alpha > 0.001 {
+							let geometry = card_geometry(size);
+							push_card_silhouette(
+								shapes,
+								[center[0] + layout.sc(4.0), center[1] + layout.sc(4.0)],
+								geometry,
+								0.0,
+								Color::rgba(0.0, 0.0, 0.0, 0.4 * shadow_alpha),
+							);
+						}
+						draw_card_shadow(shapes, center, size, shadow_alpha);
+						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
 						let hidden = Card::new(family, CardKind::Number(1));
-						draw_card(
+						draw_card_body(
 							shapes,
 							texts,
 							center,
@@ -880,6 +888,7 @@ impl TableScreen {
 							ui_scale,
 						);
 					} else {
+						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
 						empty_pile(shapes, texts, center, size, layout);
 					}
 					texts.push(SceneText::new([
@@ -896,11 +905,19 @@ impl TableScreen {
 				}
 				PileKind::Discard => {
 					if let Some(top) = pile.discard_top {
-						shapes.push(Shape::rect([
-							center[0] + layout.sc(4.0),
-							center[1] + layout.sc(4.0),
-						], [size[0], size[1]], layout.sc(7.0), Color::rgba(0.0, 0.0, 0.0, 0.4)));
-						draw_card(
+						if shadow_alpha > 0.001 {
+							let geometry = card_geometry(size);
+							push_card_silhouette(
+								shapes,
+								[center[0] + layout.sc(4.0), center[1] + layout.sc(4.0)],
+								geometry,
+								0.0,
+								Color::rgba(0.0, 0.0, 0.0, 0.4 * shadow_alpha),
+							);
+						}
+						draw_card_shadow(shapes, center, size, shadow_alpha);
+						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
+						draw_card_body(
 							shapes,
 							texts,
 							center,
@@ -912,6 +929,7 @@ impl TableScreen {
 							ui_scale,
 						);
 					} else {
+						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
 						empty_pile(shapes, texts, center, size, layout);
 					}
 					texts.push(SceneText::new([
@@ -1024,16 +1042,21 @@ impl TableScreen {
 				);
 				let card_size = [hand_size[0] * grow, hand_size[1] * grow];
 				let outline_strength = self.outlines.discard_old(family);
-				outline::draw(
+				draw_card_shadow(
 					shapes,
 					center,
 					card_size,
-					card_size[0] * 0.09,
+					(1.0 - outline_strength).clamp(0.0, 1.0),
+				);
+				outline::draw_card(
+					shapes,
+					center,
+					card_size,
 					outline_strength,
 					pulse,
 					layout.s,
 				);
-				draw_card(
+				draw_card_body(
 					shapes,
 					texts,
 					center,
@@ -1058,16 +1081,22 @@ impl TableScreen {
 					let center = [base_center[0], base_center[1] - layout.sc(8.0) * hover];
 					let grow = 1.0 + 0.05 * hover;
 					let card_size = [hand_size[0] * grow, hand_size[1] * grow];
-					outline::draw(
+					let outline_strength = self.outlines.discard_drawn();
+					draw_card_shadow(
 						shapes,
 						center,
 						card_size,
-						card_size[0] * 0.09,
-						self.outlines.discard_drawn(),
+						(1.0 - outline_strength).clamp(0.0, 1.0),
+					);
+					outline::draw_card(
+						shapes,
+						center,
+						card_size,
+						outline_strength,
 						pulse,
 						layout.s,
 					);
-					draw_card(
+					draw_card_body(
 						shapes,
 						texts,
 						center,
@@ -2422,7 +2451,7 @@ fn draw_panel_shell(
 	let center = layout.map(metrics.center);
 	let half = [layout.sc(metrics.half[0]), layout.sc(metrics.half[1])];
 	let size = [half[0] * 2.0, half[1] * 2.0];
-	outline::draw(shapes, center, size, layout.sc(16.0), outline_strength, pulse, layout.s);
+	outline::draw_rounded(shapes, center, size, layout.sc(16.0), outline_strength, pulse, layout.s);
 	let base_alpha = if dimmed { 0.45 } else { 0.92 };
 	shapes.push(Shape::rect(center, size, layout.sc(16.0), PANEL.with_alpha(base_alpha)));
 	if active > 0.001 {
@@ -2831,11 +2860,12 @@ fn draw_card_flight(
 		1.0
 	};
 	let outline_strength = flight.outline.strength(outlines) * fade;
-	outline::draw(
+	let shadow_alpha = (fade - outline_strength).max(0.0);
+	draw_card_shadow(shapes, center, size, shadow_alpha);
+	outline::draw_card(
 		shapes,
 		center,
 		size,
-		size[0] * 0.09,
 		outline_strength,
 		pulse,
 		layout.s,
@@ -2844,7 +2874,7 @@ fn draw_card_flight(
 	let to_up = if flight.to_face_up { 1.0 } else { 0.0 };
 	let face_up = from_up + (to_up - from_up) * eased;
 	if face_up > 0.001 {
-		draw_card(
+		draw_card_body(
 			shapes,
 			texts,
 			center,
@@ -2857,7 +2887,7 @@ fn draw_card_flight(
 		);
 	}
 	if face_up < 0.999 {
-		draw_card(
+		draw_card_body(
 			shapes,
 			texts,
 			center,
@@ -2965,7 +2995,7 @@ fn draw_roll_die(
 	size: f32,
 	value: u8,
 ) {
-	outline::draw(shapes, center, [size, size], size * 0.18, 1.0, pulse, layout.s);
+	outline::draw_rounded(shapes, center, [size, size], size * 0.18, 1.0, pulse, layout.s);
 	draw_die(shapes, center, size, value, 1.0);
 }
 

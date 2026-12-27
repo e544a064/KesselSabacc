@@ -204,9 +204,87 @@ fn draw_card_digit(
 	}
 }
 
+/// Shared card silhouette geometry derived from a card slot size.
+#[derive(Clone, Copy)]
+pub(crate) struct CardGeometry {
+	pub half: [f32; 2],
+	pub radius: f32,
+	pub top_x: f32,
+}
+
+pub(crate) fn card_geometry(size: [f32; 2]) -> CardGeometry {
+	let h = size[1];
+	let width = size[0].min(h * CARD_ASPECT);
+	let half = [width * 0.5, h * 0.5];
+	CardGeometry {
+		half,
+		radius: half[1] * CARD_CORNER_HALF,
+		top_x: half[0] * CARD_TOP_RATIO,
+	}
+}
+
+/// Draws the card silhouette expanded uniformly outward by `pad`.
+pub(crate) fn push_card_silhouette(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	geometry: CardGeometry,
+	pad: f32,
+	color: Color,
+) {
+	push_rounded_hex(
+		out,
+		center,
+		[geometry.half[0] + pad, geometry.half[1] + pad],
+		geometry.radius + pad,
+		geometry.top_x,
+		color,
+	);
+}
+
 /// Draw one card. `size` is [width, height]; `alpha` fades the whole card.
 /// `squash` (<1) simulates the card turning around its vertical axis during a flip.
 pub fn draw_card(
+	out: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	center: [f32; 2],
+	size: [f32; 2],
+	face: Option<Card>,
+	face_up: bool,
+	alpha: f32,
+	squash: f32,
+	ui_scale: f32,
+) {
+	if alpha <= 0.01 || squash.abs() <= 0.02 {
+		return;
+	}
+	push_card_shadow(out, center, size, alpha, squash);
+	draw_card_body(out, texts, center, size, face, face_up, alpha, squash, ui_scale);
+}
+
+pub fn draw_card_shadow(out: &mut Vec<Shape>, center: [f32; 2], size: [f32; 2], alpha: f32) {
+	push_card_shadow(out, center, size, alpha, 1.0);
+}
+
+fn push_card_shadow(out: &mut Vec<Shape>, center: [f32; 2], size: [f32; 2], alpha: f32, squash: f32) {
+	if alpha <= 0.01 || squash.abs() <= 0.02 {
+		return;
+	}
+	let geometry = card_geometry(size);
+	let half = [geometry.half[0] * squash.abs(), geometry.half[1]];
+	if half[0] <= 0.05 {
+		return;
+	}
+	push_rounded_hex(
+		out,
+		[center[0], center[1] + size[1] * 0.035],
+		[half[0] * 0.98, half[1] * 0.98],
+		geometry.radius,
+		geometry.top_x * squash.abs() * 0.98,
+		Color::rgba(0.0, 0.0, 0.0, 0.45 * alpha),
+	);
+}
+
+pub fn draw_card_body(
 	out: &mut Vec<Shape>,
 	texts: &mut Vec<SceneText>,
 	center: [f32; 2],
@@ -222,22 +300,14 @@ pub fn draw_card(
 		return;
 	}
 	let h = size[1];
-	let base_w = size[0].min(h * CARD_ASPECT);
-	let w = base_w * squash.abs();
+	let geometry = card_geometry(size);
+	let half = [geometry.half[0] * squash.abs(), geometry.half[1]];
+	let w = half[0] * 2.0;
 	if w <= 0.1 {
 		return;
 	}
-	let half = [w * 0.5, h * 0.5];
-	let radius = half[1] * CARD_CORNER_HALF;
-	let top_x = half[0] * CARD_TOP_RATIO;
-	push_rounded_hex(
-		out,
-		[center[0], center[1] + h * 0.035],
-		[half[0] * 0.98, half[1] * 0.98],
-		radius,
-		top_x * 0.98,
-		Color::rgba(0.0, 0.0, 0.0, 0.45 * alpha),
-	);
+	let radius = geometry.radius;
+	let top_x = geometry.top_x * squash.abs();
 	let show_face = face_up && squash > 0.0 && face.is_some();
 	if !show_face {
 		let family = face.map(|card| card.family);
