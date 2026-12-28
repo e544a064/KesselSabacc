@@ -46,6 +46,11 @@ const BANNER_FADE_SECONDS: f32 = 0.18;
 const BANNER_BASE_Y: f32 = 236.0;
 const PORTRAIT_HUD_HEIGHT_TOUCH: f32 = 42.0;
 const PORTRAIT_HUD_HEIGHT_DESKTOP: f32 = 34.0;
+const PORTRAIT_OWN_CHIP_TILE_SIZE: [f32; 2] = [52.0, 30.0];
+const PORTRAIT_OWN_CHIP_GAP: f32 = 8.0;
+const PORTRAIT_OPPONENT_CHIP_TILE_SIZE: [f32; 2] = [48.0, 28.0];
+const PORTRAIT_OPPONENT_CHIP_GAP: f32 = 5.0;
+const PORTRAIT_OPPONENT_CHIPS_Y_OFFSET: f32 = 14.0;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
 const HAND_CARD_BASE_SIZE: [f32; 2] = [112.0, 156.0];
@@ -783,18 +788,25 @@ impl TableScreen {
 			for index in played_count..(played_count + hidden) {
 				token_slots[index] = TokenSlot::Hidden;
 			}
+			let chip_animating = self.chip_flights.iter().any(|flight| flight.seat == slot.player);
+			let (shown_chips, shown_pot) = animated_chip_counts(
+				player.chips,
+				player.hand_pot,
+				chip_animating,
+			);
 			if layout.portrait {
-				draw_compact_chip_tiles(
-					shapes,
-					texts,
-					layout,
-					[slot.center[0], slot.center[1] + 14.0],
-					[48.0, 28.0],
-					5.0,
-					player.chips,
-					player.hand_pot,
-					8.5,
-				);
+				if let Some((hand_center, pot_center, _)) = layout.portrait_chip_tiles(slot.player) {
+					draw_compact_chip_tiles(
+						shapes,
+						texts,
+						layout,
+						(hand_center, pot_center),
+						PORTRAIT_OPPONENT_CHIP_TILE_SIZE,
+						shown_chips,
+						shown_pot,
+						8.5,
+					);
+				}
 				draw_compact_token_row(
 					shapes,
 					texts,
@@ -806,7 +818,7 @@ impl TableScreen {
 					7.2,
 				);
 			} else {
-				draw_chip_column(shapes, texts, layout, metrics, player.chips, player.hand_pot);
+				draw_chip_column(shapes, texts, layout, metrics, shown_chips, shown_pot);
 				draw_token_column(shapes, texts, layout, metrics, token_slots);
 			}
 
@@ -1064,7 +1076,13 @@ impl TableScreen {
 				CREAM,
 				Align2::CENTER_CENTER,
 			));
-			draw_chip_column(shapes, texts, layout, my_metrics, me.chips, me.hand_pot);
+			let chip_animating = self.chip_flights.iter().any(|flight| flight.seat == view.you);
+			let (shown_chips, shown_pot) = animated_chip_counts(
+				me.chips,
+				me.hand_pot,
+				chip_animating,
+			);
+			draw_chip_column(shapes, texts, layout, my_metrics, shown_chips, shown_pot);
 			let mut my_token_slots = [TokenSlot::Empty; 3];
 			let mut slot_index = 0usize;
 			for token in &view.your_tokens {
@@ -1235,17 +1253,24 @@ impl TableScreen {
 					slot_index += 1;
 				}
 			}
-			draw_compact_chip_tiles(
-				shapes,
-				texts,
-				layout,
-				layout.own_chips_center,
-				[52.0, 30.0],
-				8.0,
+			let chip_animating = self.chip_flights.iter().any(|flight| flight.seat == view.you);
+			let (shown_chips, shown_pot) = animated_chip_counts(
 				me.chips,
 				me.hand_pot,
-				9.0,
+				chip_animating,
 			);
+			if let Some((hand_center, pot_center, _)) = layout.portrait_chip_tiles(view.you) {
+				draw_compact_chip_tiles(
+					shapes,
+					texts,
+					layout,
+					(hand_center, pot_center),
+					PORTRAIT_OWN_CHIP_TILE_SIZE,
+					shown_chips,
+					shown_pot,
+					9.0,
+				);
+			}
 			draw_compact_token_row(
 				shapes,
 				texts,
@@ -3104,19 +3129,30 @@ impl Layout {
 		self.hit(rect, pos)
 	}
 
-	fn chip_tile_center(&self, seat: PlayerId, tile: ChipTile) -> Option<[f32; 2]> {
-		if self.portrait && seat == self.you {
-			let offset = match tile {
-				ChipTile::Hand => -30.0,
-				ChipTile::Pot => 30.0,
-			};
-			return Some(self.map([
-				self.own_chips_center[0] + offset,
-				self.own_chips_center[1],
-			]));
+	/// Portrait compact chip tile centres in base coordinates, plus the chip stack radius.
+	fn portrait_chip_tiles(&self, seat: PlayerId) -> Option<([f32; 2], [f32; 2], f32)> {
+		if !self.portrait {
+			return None;
 		}
-		let metrics = PanelMetrics::from_seat(self, seat)?;
-		Some(self.map(metrics.chip_tile_center(tile)))
+		if seat == self.you {
+			let step = PORTRAIT_OWN_CHIP_TILE_SIZE[0] + PORTRAIT_OWN_CHIP_GAP;
+			let radius = PORTRAIT_OWN_CHIP_TILE_SIZE[1] * 0.19;
+			Some((
+				[self.own_chips_center[0] - step * 0.5, self.own_chips_center[1]],
+				[self.own_chips_center[0] + step * 0.5, self.own_chips_center[1]],
+				radius,
+			))
+		} else {
+			let slot = self.opponents.iter().find(|slot| slot.player == seat)?;
+			let step = PORTRAIT_OPPONENT_CHIP_TILE_SIZE[0] + PORTRAIT_OPPONENT_CHIP_GAP;
+			let radius = PORTRAIT_OPPONENT_CHIP_TILE_SIZE[1] * 0.19;
+			let group = [slot.center[0], slot.center[1] + PORTRAIT_OPPONENT_CHIPS_Y_OFFSET];
+			Some((
+				[group[0] - step * 0.5, group[1]],
+				[group[0] + step * 0.5, group[1]],
+				radius,
+			))
+		}
 	}
 
 	fn slot_rect(&self, slot: CardSlot) -> Option<([f32; 2], [f32; 2])> {
@@ -3280,21 +3316,17 @@ fn draw_compact_chip_tiles(
 	shapes: &mut Vec<Shape>,
 	texts: &mut Vec<SceneText>,
 	layout: &Layout,
-	center: [f32; 2],
+	centers: ([f32; 2], [f32; 2]),
 	tile_size: [f32; 2],
-	gap: f32,
 	chips: u8,
 	hand_pot: u8,
 	label_font_base: f32,
 ) {
-	let step = tile_size[0] + gap;
 	let entries = [
-		(format!("Hand {chips}"), chips),
-		(format!("Pot {hand_pot}"), hand_pot),
+		(centers.0, format!("Hand {chips}"), chips),
+		(centers.1, format!("Pot {hand_pot}"), hand_pot),
 	];
-	for (index, (label, count)) in entries.into_iter().enumerate() {
-		let offset = if index == 0 { -0.5 } else { 0.5 };
-		let base_center = [center[0] + offset * step, center[1]];
+	for (base_center, label, count) in entries {
 		let label_pos = layout.map([
 			base_center[0],
 			base_center[1] - tile_size[1] * 0.5 - 7.0,
@@ -3433,23 +3465,43 @@ fn draw_token_column(
 	}
 }
 
+fn animated_chip_counts(chips: u8, hand_pot: u8, animating: bool) -> (u8, u8) {
+	if animating {
+		(chips.saturating_add(1), hand_pot.saturating_sub(1))
+	} else {
+		(chips, hand_pot)
+	}
+}
+
 fn draw_chip_flight(shapes: &mut Vec<Shape>, layout: &Layout, now: Instant, flight: &ChipFlight) {
 	let progress = flight_progress_duration(flight.started, now, CHIP_FLIGHT_SECONDS);
 	if progress >= 1.0 {
 		return;
 	}
-	let Some(from) = layout.chip_tile_center(flight.seat, ChipTile::Hand) else {
-		return;
+	let (from_base, to_base, radius_base, arc_base) = if layout.portrait {
+		let Some((hand, pot, radius)) = layout.portrait_chip_tiles(flight.seat) else {
+			return;
+		};
+		(hand, pot, radius, 6.0)
+	} else {
+		let Some(metrics) = PanelMetrics::from_seat(layout, flight.seat) else {
+			return;
+		};
+		(
+			metrics.chip_tile_center(ChipTile::Hand),
+			metrics.chip_tile_center(ChipTile::Pot),
+			7.5,
+			12.0,
+		)
 	};
-	let Some(to) = layout.chip_tile_center(flight.seat, ChipTile::Pot) else {
-		return;
-	};
+	let from = layout.map(from_base);
+	let to = layout.map(to_base);
 	let eased = outline::smoothstep(progress);
 	let center = [
 		from[0] + (to[0] - from[0]) * eased,
-		from[1] + (to[1] - from[1]) * eased - layout.sc(12.0) * (PI * eased).sin(),
+		from[1] + (to[1] - from[1]) * eased - layout.sc(arc_base) * (PI * eased).sin(),
 	];
-	draw_chip_stack(shapes, center, 1, layout.sc(7.5), 1.0, GOLD);
+	draw_chip_stack(shapes, center, 1, layout.sc(radius_base), 1.0, GOLD);
 }
 
 fn token_fx_destinations(event: &TokenPlayEvent) -> Vec<TokenFxAnchor> {
@@ -4318,5 +4370,33 @@ mod tests {
 			started: Instant::now(),
 		};
 		assert!(!pile_accepting_flight(&[other], discard));
+	}
+	#[test]
+	fn portrait_chip_animation_uses_drawn_horizontal_tile_centres() {
+		let (view, _) = banner_fixture();
+		let insets = ui::Insets { left: 20.0, top: 12.0, right: 24.0, bottom: 16.0 };
+		let viewport = Viewport::new([393.0, 807.0], insets, true);
+		let layout = Layout::new(&view, viewport);
+		let (own_hand, own_pot, own_radius) = layout.portrait_chip_tiles(view.you).expect("own tiles");
+		assert_eq!(own_hand[1], own_pot[1]);
+		assert!(own_hand[0] < own_pot[0]);
+		assert_eq!(
+			own_pot[0] - own_hand[0],
+			PORTRAIT_OWN_CHIP_TILE_SIZE[0] + PORTRAIT_OWN_CHIP_GAP,
+		);
+		assert_eq!(own_radius, PORTRAIT_OWN_CHIP_TILE_SIZE[1] * 0.19);
+		let opponent = layout.opponents[0].player;
+		let (hand, pot, radius) = layout.portrait_chip_tiles(opponent).expect("opponent tiles");
+		assert_eq!(hand[1], pot[1]);
+		assert!(hand[0] < pot[0]);
+		assert_eq!(
+			pot[0] - hand[0],
+			PORTRAIT_OPPONENT_CHIP_TILE_SIZE[0] + PORTRAIT_OPPONENT_CHIP_GAP,
+		);
+		assert_eq!(radius, PORTRAIT_OPPONENT_CHIP_TILE_SIZE[1] * 0.19);
+		assert_eq!(layout.portrait_chip_tiles(99), None);
+		assert_eq!(animated_chip_counts(6, 0, true), (7, 0));
+		assert_eq!(animated_chip_counts(5, 1, true), (6, 0));
+		assert_eq!(animated_chip_counts(5, 1, false), (5, 1));
 	}
 }
