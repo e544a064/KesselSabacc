@@ -1240,20 +1240,24 @@ impl TableScreen {
 		}
 
 		// Dice displayed over the centre during dice choices.
+		let dice_panel = if layout.portrait { [132.0, 78.0] } else { [170.0, 104.0] };
+		let die_base = if layout.portrait { 44.0 } else { 58.0 };
+		let die_offset = if layout.portrait { 28.0 } else { 36.0 };
+		let die_label_y = if layout.portrait { 30.0 } else { 40.0 };
 		match &view.phase {
 			ViewPhase::Reveal => {
 				if let Some(offer) = view.dice_offer {
 					let c = layout.map(layout.dice_center);
 					shapes.push(Shape::rect(c, [
-						layout.sc(170.0),
-						layout.sc(104.0),
-					], layout.sc(18.0), PANEL.with_alpha(0.94)));
-					let die_size = layout.sc(58.0) * pop;
+						layout.sc(dice_panel[0]),
+						layout.sc(dice_panel[1]),
+					], layout.sc(16.0), PANEL.with_alpha(0.94)));
+					let die_size = layout.sc(die_base) * pop;
 					draw_roll_die(
 						shapes,
 						layout,
 						pulse,
-						[c[0] - layout.sc(36.0), c[1]],
+						[c[0] - layout.sc(die_offset), c[1]],
 						die_size,
 						offer.dice[0],
 					);
@@ -1261,14 +1265,14 @@ impl TableScreen {
 						shapes,
 						layout,
 						pulse,
-						[c[0] + layout.sc(36.0), c[1]],
+						[c[0] + layout.sc(die_offset), c[1]],
 						die_size,
 						offer.dice[1],
 					);
 					let chooser = (
 						seats.get(usize::from(offer.player)).map(|info| info.name.clone()).unwrap_or_default()
 					);
-					texts.push(SceneText::new([c[0], c[1] + layout.sc(40.0)], format!(
+					texts.push(SceneText::new([c[0], c[1] + layout.sc(die_label_y)], format!(
 						"{chooser}: Imposter roll ({})",
 						offer.family.name(),
 					), layout.font(11.0), CREAM, Align2::CENTER_CENTER));
@@ -1277,15 +1281,15 @@ impl TableScreen {
 			ViewPhase::TokenRoll { dice, .. } => {
 				let c = layout.map(layout.dice_center);
 				shapes.push(Shape::rect(c, [
-					layout.sc(170.0),
-					layout.sc(104.0),
-				], layout.sc(18.0), PANEL.with_alpha(0.94)));
-				let die_size = layout.sc(58.0) * pop;
+					layout.sc(dice_panel[0]),
+					layout.sc(dice_panel[1]),
+				], layout.sc(16.0), PANEL.with_alpha(0.94)));
+				let die_size = layout.sc(die_base) * pop;
 				draw_roll_die(
 					shapes,
 					layout,
 					pulse,
-					[c[0] - layout.sc(36.0), c[1]],
+					[c[0] - layout.sc(die_offset), c[1]],
 					die_size,
 					dice[0],
 				);
@@ -1293,13 +1297,13 @@ impl TableScreen {
 					shapes,
 					layout,
 					pulse,
-					[c[0] + layout.sc(36.0), c[1]],
+					[c[0] + layout.sc(die_offset), c[1]],
 					die_size,
 					dice[1],
 				);
 				texts.push(SceneText::new([
 					c[0],
-					c[1] + layout.sc(40.0),
+					c[1] + layout.sc(die_label_y),
 				], "Prime Sabacc roll", layout.font(11.0), CREAM, Align2::CENTER_CENTER));
 			}
 			_ => {}
@@ -3025,7 +3029,7 @@ impl Layout {
 			center_x,
 			banner_center: [center_x, banner_y],
 			ring_center: [center_x, pile_y],
-			dice_center: [center_x, banner_y],
+			dice_center: [center_x, banner_y + 68.0],
 			pick_prompt_center: [center_x, hand_y],
 			you: view.you,
 			opponents,
@@ -3866,6 +3870,7 @@ fn summary_table(
 			. corner_radius(egui::CornerRadius::same(8))
 			. inner_margin(egui::Margin::symmetric(9, 6))
 			. show(ui, |ui| {
+				ui.set_min_width(ui.available_width());
 				ui.horizontal_wrapped(|ui| {
 					ui.label(RichText::new(name).size(font).strong().color(c32(name_color)));
 					ui.label(
@@ -4146,5 +4151,24 @@ mod tests {
 		assert!(hand_bottom < content_bottom - 100.0);
 		let top = insets.top + (layout.opponents[0].center[1] - layout.opponents[0].half[1]) * layout.s;
 		assert!(top >= insets.top + 100.0);
+	}
+	#[test]
+	fn back_closes_overlays_before_asking_to_leave() {
+		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
+		let mut screen = TableScreen::new(session);
+		screen.token_panel = true;
+		screen.handle_back();
+		assert!(!screen.token_panel);
+		assert!(!screen.leave_confirm);
+		screen.show_rules = true;
+		screen.handle_back();
+		assert!(!screen.show_rules);
+		assert!(!screen.leave_confirm);
+		screen.handle_back();
+		assert!(screen.leave_confirm);
+		assert!(!screen.leave_requested);
+		screen.handle_back();
+		assert!(!screen.leave_confirm);
+		assert!(!screen.leave_requested);
 	}
 }
