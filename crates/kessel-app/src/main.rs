@@ -9,6 +9,7 @@ mod app;
 mod art;
 mod outline;
 mod paths;
+mod platform;
 mod session;
 mod table;
 mod ui;
@@ -25,7 +26,7 @@ fn main() -> anyhow::Result<()> {
 		}
 	};
 	let event_loop = EventLoop::new()?;
-	let mut application = app::App::new(data_dir);
+	let mut application = app::App::new(data_dir, platform::Platform::desktop());
 	event_loop.run_app(&mut application)?;
 	Ok(())
 }

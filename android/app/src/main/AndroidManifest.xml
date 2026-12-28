@@ -10,7 +10,6 @@
 	<application
 		android:allowBackup="false"
 		android:enableOnBackInvokedCallback="false"
-		android:hasCode="false"
 		android:icon="@drawable/ic_launcher"
 		android:label="Kessel Sabacc"
 		android:roundIcon="@drawable/ic_launcher"

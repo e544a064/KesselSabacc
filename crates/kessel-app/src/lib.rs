@@ -11,6 +11,8 @@ mod outline;
 #[cfg(target_os = "android")]
 mod paths;
 #[cfg(target_os = "android")]
+mod platform;
+#[cfg(target_os = "android")]
 mod session;
 #[cfg(target_os = "android")]
 mod table;

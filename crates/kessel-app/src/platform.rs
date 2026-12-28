@@ -1,0 +1,145 @@
+use crate::ui::Insets;
+
+#[cfg(target_os = "android")]
+#[derive(Clone)]
+pub struct Platform {
+	app: android_activity::AndroidApp,
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Clone)]
+pub struct Platform;
+
+#[cfg(not(target_os = "android"))]
+impl Platform {
+	pub fn desktop() -> Platform {
+		Platform
+	}
+
+	pub fn insets(&self, _window_px: [f32; 2], _ppp: f32) -> Insets {
+		Insets::default()
+	}
+
+	pub fn show_fatal_error(&self, title: &str, message: &str) {
+		eprintln!("{title}: {message}");
+	}
+}
+
+#[cfg(target_os = "android")]
+fn bridge_class<'local>(
+	env: &mut jni::JNIEnv<'local>,
+	activity: &jni::objects::JObject<'local>,
+) -> Option<jni::objects::JClass<'local>> {
+	let loader = (
+		env
+		. call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+		. ok()?
+		. l()
+		. ok()?
+	);
+	let name = env.new_string("com.kesselsabacc.game.PlatformBridge").ok()?;
+	let class = (
+		env
+		. call_method(
+			&loader,
+			"loadClass",
+			"(Ljava/lang/String;)Ljava/lang/Class;",
+			&[jni::objects::JValue::Object(&name)],
+		)
+		. ok()?
+		. l()
+		. ok()?
+	);
+	Some(jni::objects::JClass::from(class))
+}
+
+#[cfg(target_os = "android")]
+impl Platform {
+	pub fn android(app: android_activity::AndroidApp) -> Platform {
+		let platform = Platform { app };
+		platform.install_insets_listener();
+		platform
+	}
+
+	fn with_env<R>(&self, f: impl FnOnce(&mut jni::JNIEnv<'_>) -> Option<R>) -> Option<R> {
+		let vm = unsafe { jni::JavaVM::from_raw(self.app.vm_as_ptr().cast()) }.ok()?;
+		let mut env = vm.attach_current_thread().ok()?;
+		f(&mut env)
+	}
+
+	fn activity<'local>(&self) -> jni::objects::JObject<'local> {
+		unsafe { jni::objects::JObject::from_raw(self.app.activity_as_ptr().cast()) }
+	}
+
+	fn install_insets_listener(&self) {
+		let _ = self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let result = env.call_static_method(
+				class,
+				"installInsetsListener",
+				"(Landroid/app/Activity;)V",
+				&[jni::objects::JValue::Object(&activity)],
+			);
+			if result.is_err() {
+				let _ = env.exception_clear();
+			}
+			Some(())
+		});
+	}
+
+	fn jni_insets(&self) -> Option<[i32; 4]> {
+		self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let value = (
+				env
+				. call_static_method(class, "windowInsets", "()[I", &[])
+				. ok()?
+				. l()
+				. ok()?
+			);
+			let array = jni::objects::JIntArray::from(value);
+			let mut values = [0i32; 4];
+			env.get_int_array_region(&array, 0, &mut values).ok()?;
+			Some(values)
+		})
+	}
+
+	pub fn insets(&self, _window_px: [f32; 2], ppp: f32) -> Insets {
+		let Some([left, top, right, bottom]) = self.jni_insets() else {
+			return Insets::default();
+		};
+		let scale = ppp.max(1.0);
+		Insets {
+			left: left as f32 / scale,
+			top: top as f32 / scale,
+			right: right as f32 / scale,
+			bottom: bottom as f32 / scale,
+		}
+	}
+
+	pub fn show_fatal_error(&self, title: &str, message: &str) {
+		eprintln!("{title}: {message}");
+		let _ = self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let title = env.new_string(title).ok()?;
+			let message = env.new_string(message).ok()?;
+			let result = env.call_static_method(
+				class,
+				"showFatalError",
+				"(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V",
+				&[
+					jni::objects::JValue::Object(&activity),
+					jni::objects::JValue::Object(&title),
+					jni::objects::JValue::Object(&message),
+				],
+			);
+			if result.is_err() {
+				let _ = env.exception_clear();
+			}
+			Some(())
+		});
+	}
+}

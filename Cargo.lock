@@ -2234,6 +2234,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "iroh",
+ "jni 0.21.1",
  "kessel-bot",
  "kessel-core",
  "kessel-net",

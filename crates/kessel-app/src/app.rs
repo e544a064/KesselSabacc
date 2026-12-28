@@ -34,6 +34,7 @@ use winit::window::Window;
 use winit::window::WindowId;
 
 use crate::art::*;
+use crate::platform::Platform;
 use crate::session::TableSession;
 use crate::session::seed_from_clock;
 use crate::session::seats_from_lobby;
@@ -53,6 +54,7 @@ pub struct App {
 	prefs: Option<PathBuf>,
 	prefs_dirty: bool,
 	card_style: CardStyle,
+	platform: Platform,
 	gfx: Option<Gfx>,
 	screen: Screen,
 	toast: Option<(String, Instant)>,
@@ -220,7 +222,7 @@ fn parse_prefs(text: &str) -> (String, CardStyle) {
 }
 
 impl App {
-	pub fn new(data_dir_override: Option<PathBuf>) -> App {
+	pub fn new(data_dir_override: Option<PathBuf>, platform: Platform) -> App {
 		let runtime = (
 			tokio::runtime::Builder::new_multi_thread()
 			. enable_all()
@@ -265,6 +267,7 @@ impl App {
 			prefs: prefs_path,
 			prefs_dirty: false,
 			card_style: initial_style,
+			platform,
 			gfx: None,
 			screen: Screen::Menu,
 			toast: prefs_error.map(|text| (text, Instant::now())),
@@ -509,16 +512,18 @@ impl App {
 				_ => return,
 			}
 		};
-		let (logical_size, raw_input, egui_ctx) = {
+		let (logical_size, insets, raw_input, egui_ctx) = {
 			let Some(gfx) = self.gfx.as_mut() else {
 				return;
 			};
 			let ppp = gfx.egui_ctx.pixels_per_point();
-			let size = [gfx.config.width as f32 / ppp, gfx.config.height as f32 / ppp];
+			let window_px = [gfx.config.width as f32, gfx.config.height as f32];
+			let size = [window_px[0] / ppp, window_px[1] / ppp];
+			let insets = self.platform.insets(window_px, ppp);
 			let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
-			(size, raw_input, gfx.egui_ctx.clone())
+			(size, insets, raw_input, gfx.egui_ctx.clone())
 		};
-		let viewport = Viewport::new(logical_size, ui::Insets::default(), touch_ui());
+		let viewport = Viewport::new(logical_size, insets, touch_ui());
 		let mut out = SceneOut::default();
 		let mut full_output = egui_ctx.run_ui(raw_input, |root| {
 			self.ui(root, &mut out, viewport);
@@ -776,7 +781,8 @@ impl ApplicationHandler for App {
 				self.gfx = Some(gfx);
 			}
 			Err(err) => {
-				eprintln!("could not start graphics: {err:#}");
+				let message = format!("Could not start graphics: {err:#}");
+				self.platform.show_fatal_error("Kessel Sabacc - graphics error", &message);
 				event_loop.exit();
 			}
 		}
