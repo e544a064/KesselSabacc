@@ -143,6 +143,39 @@ fn drive_action(view: &PlayerView) -> Option<Action> {
 	kessel_bot::choose_action(view)
 }
 
+fn decision_key(view: &PlayerView) -> (u32, u8, u8, u8, bool, bool, [u8; 2], bool) {
+	let active = view.active.unwrap_or(u8::MAX);
+	let turns = view.players.get(usize::from(active)).map(|player| player.turns_taken).unwrap_or(0);
+	let mut dice = [0u8; 2];
+	let phase = match &view.phase {
+		ViewPhase::TokenPick => 0,
+		ViewPhase::Turn => 1,
+		ViewPhase::Discard { .. } => 2,
+		ViewPhase::TokenRoll { dice: rolled, .. } => {
+			dice = *rolled;
+			3
+		}
+		ViewPhase::Reveal => {
+			if let Some(offer) = view.dice_offer {
+				dice = offer.dice;
+			}
+			4
+		}
+		ViewPhase::RoundEnd => 5,
+		ViewPhase::GameOver => 6,
+	};
+	(
+		view.round,
+		phase,
+		active,
+		turns,
+		view.your_picked,
+		view.pending_draw.is_some(),
+		dice,
+		view.turn_token_played,
+	)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_and_client_play_a_full_game_with_reconnect_and_redacted_views() {
 	let runtime = tokio::runtime::Handle::current();
@@ -258,8 +291,8 @@ async fn host_and_client_play_a_full_game_with_reconnect_and_redacted_views() {
 	// Drive both human seats with the bot heuristic until the game is over.
 	let mut final_host: Option<PlayerView> = None;
 	let mut final_leia: Option<PlayerView> = None;
-	let mut host_picked = true;
-	let mut leia_picked = true;
+	let mut host_last_decision = Some(decision_key(&host_pick_view));
+	let mut leia_last_decision = Some(decision_key(&resync));
 	let mut checked_turns = 0usize;
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
 	while final_host.is_none() || final_leia.is_none() {
@@ -268,13 +301,10 @@ async fn host_and_client_play_a_full_game_with_reconnect_and_redacted_views() {
 				match event {
 					Some(HostEvent::View(view)) => {
 						if final_host.is_none() {
-							// Views queued from earlier bot token picks are stale once the host has picked.
-							let stale_pick = matches!(view.phase, ViewPhase::TokenPick) && host_picked;
-							if !stale_pick {
-								if let Some(action) = drive_action(&view) {
-									if matches!(action, Action::PickTokens { .. }) {
-										host_picked = true;
-									}
+							if let Some(action) = drive_action(&view) {
+								let key = decision_key(&view);
+								if host_last_decision != Some(key) {
+									host_last_decision = Some(key);
 									host.send_action(action);
 								}
 							}
@@ -304,12 +334,10 @@ async fn host_and_client_play_a_full_game_with_reconnect_and_redacted_views() {
 								),
 							);
 							assert_eq!(view.you, 2);
-							let stale_pick = matches!(view.phase, ViewPhase::TokenPick) && leia_picked;
-							if !stale_pick {
-								if let Some(action) = drive_action(&view) {
-									if matches!(action, Action::PickTokens { .. }) {
-										leia_picked = true;
-									}
+							if let Some(action) = drive_action(&view) {
+								let key = decision_key(&view);
+								if leia_last_decision != Some(key) {
+									leia_last_decision = Some(key);
 									leia.send_action(action);
 								}
 							}
