@@ -144,9 +144,11 @@ impl Gfx {
 			}))
 			. context("no suitable graphics adapter")?
 		);
+		let limits = adapter.limits();
 		let (device, queue) = (
 			pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
 				label: Some("kessel device"),
+				required_limits: limits,
 				..Default::default()
 			}))
 			. context("create graphics device")?
@@ -778,6 +780,13 @@ impl ApplicationHandler for App {
 				event_loop.exit();
 			}
 		}
+	}
+
+	fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+		// Android destroys the native surface while paused; drop the window/surface and
+		// recreate them on the next resumed event while keeping all game state in memory.
+		self.gfx = None;
+		self.save_name_if_dirty();
 	}
 
 	fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {

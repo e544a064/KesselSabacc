@@ -11,6 +11,7 @@ pub struct DataDirInputs<'a> {
 
 /// Parses `--data-dir <path>` and `--data-dir=<path>`; relative paths resolve against `cwd`.
 /// Unrelated arguments are ignored; the last `--data-dir` wins.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn parse_data_dir_arg(args: &[String], cwd: &Path) -> Result<Option<PathBuf>, String> {
 	let mut iter = args.iter();
 	let mut chosen: Option<PathBuf> = None;

@@ -8,6 +8,11 @@ license.workspace = true
 [lints.rust]
 unused_parens = "allow"
 
+[lib]
+name = "kessel_sabacc"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
 [[bin]]
 name = "kessel-sabacc"
 path = "src/main.rs"
@@ -29,3 +34,7 @@ pollster.workspace = true
 tokio.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+winit = { workspace = true, features = ["android-native-activity"] }

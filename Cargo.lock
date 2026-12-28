@@ -2226,6 +2226,7 @@ dependencies = [
 name = "kessel-app"
 version = "0.1.0"
 dependencies = [
+ "android-activity",
  "anyhow",
  "bytemuck",
  "directories",
