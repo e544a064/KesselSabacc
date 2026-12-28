@@ -30,6 +30,8 @@ use crate::session::BannerLine;
 use crate::session::SeatDisplay;
 use crate::session::TableKind;
 use crate::session::TableSession;
+use crate::ui;
+use crate::ui::Viewport;
 
 const BASE_W: f32 = 1000.0;
 const BASE_H: f32 = 640.0;
@@ -392,7 +394,7 @@ impl TableScreen {
 		&mut self,
 		ctx: &Context,
 		out: &mut SceneOut,
-		viewport: [f32; 2],
+		viewport: Viewport,
 		card_style: &mut CardStyle,
 	) {
 		let now = Instant::now();
@@ -409,10 +411,9 @@ impl TableScreen {
 		let paid = self.advance_chip_flights(now, &view);
 		self.advance_opponent_discards(now, &view, &paid);
 		self.advance_token_fx(now, &view);
-		let page = viewport[0].max(1.0);
-		let page_h = viewport[1].max(1.0);
+		let [page, page_h] = viewport.content_size();
 		if page < 520.0 || (page < 780.0 && page_h > page) {
-			self.rotate_prompt(ctx, [page, page_h], &view);
+			self.rotate_prompt(ctx, viewport, &view);
 			self.session.report_animations(None);
 			return;
 		}
@@ -578,20 +579,20 @@ impl TableScreen {
 		self.status_banner(ctx, &layout);
 		self.host_takeover_buttons(ctx, &layout, &seats);
 		if !modal_open {
-			self.token_panel_window(ctx, &layout, &view, &seats);
-			self.rules_window(ctx, &layout);
+			self.token_panel_window(ctx, &layout, &view, &seats, viewport);
+			self.rules_window(ctx, &layout, viewport);
 		}
 		if pick_modal {
-			self.token_pick_window(ctx, &view, [page, page_h]);
+			self.token_pick_window(ctx, &view, viewport);
 		}
 		if roll_modal {
-			self.prime_window(ctx, &view, page);
+			self.prime_window(ctx, &view, viewport);
 		}
 		if reveal_modal {
-			self.reveal_window(ctx, &view, &seats, page);
+			self.reveal_window(ctx, &view, &seats, viewport);
 		}
 		if summary_modal {
-			self.summary_window(ctx, &view, &seats, page);
+			self.summary_window(ctx, &view, &seats, viewport);
 		}
 		if connected && !overlays_open {
 			self.pile_hover_callout(ctx, &layout, &view);
@@ -634,25 +635,31 @@ impl TableScreen {
 		deadline
 	}
 
-	fn rotate_prompt(&mut self, ctx: &Context, viewport: [f32; 2], view: &PlayerView) {
+	fn rotate_prompt(&mut self, ctx: &Context, viewport: Viewport, view: &PlayerView) {
+		let width = viewport.fit_width(300.0, 16.0);
+		let [offset_x, offset_y] = viewport.content_center_offset();
 		// Keep the wgpu clear colour alive behind the message.
 		egui::Area::new(egui::Id::unique("rotate_prompt"))
 		. order(egui::Order::Foreground)
-		. fixed_pos([viewport[0] * 0.5 - 150.0, viewport[1] * 0.5 - 70.0])
+		. anchor(Align2::CENTER_CENTER, [offset_x, offset_y])
+		. constrain_to(viewport.content_rect())
 		. show(ctx, |ui| {
-			ui.set_width(300.0);
+			ui.set_width(width);
 			ui.vertical_centered(|ui| {
 				ui.label(RichText::new("Rotate your device").size(22.0).strong().color(c32(GOLD)));
 				ui.add_space(8.0);
 				ui
-				. label(
-					RichText::new(
-						"Kessel Sabacc is played in landscape. Widen the window to sit at the table.",
+				. add(
+					egui::Label::new(
+						RichText::new(
+							"Kessel Sabacc is played in landscape. Widen the window to sit at the table.",
+						)
+						. size(14.0),
 					)
-					. size(14.0),
+					. wrap(),
 				);
 				ui.add_space(12.0);
-				if ui.add(button_text("Leave table", 16.0)).clicked() {
+				if ui.add(ui::button("Leave table", 16.0, viewport)).clicked() {
 					self.leave_requested = true;
 				}
 			});
@@ -1945,116 +1952,164 @@ impl TableScreen {
 	}
 	// ---- windows -----------------------------------------------------------------
 
-	fn token_pick_window(&mut self, ctx: &Context, view: &PlayerView, viewport: [f32; 2]) {
+	fn token_pick_window(&mut self, ctx: &Context, view: &PlayerView, viewport: Viewport) {
 		let _ = view;
-		let compact = viewport[1] < 520.0;
-		let font = (viewport[0] / 70.0).clamp(11.0, 16.0) * if compact { 0.95 } else { 1.0 };
-		let small = (font * 0.85).max(9.5);
-		let list_font = if compact { (font * 0.88).max(9.5) } else { font };
-		let button_size = egui::vec2(
-			if compact { 190.0 } else { 212.0 },
-			if compact { 20.0 } else { (font * 2.2).max(26.0) },
-		);
-		let row_spacing = if compact { 3.0 } else { 5.0 };
-		egui::Window::new("Draft your Shift Tokens")
-		. collapsible(false)
-		. resizable(false)
-		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-		. show(ctx, |ui| {
-			ui.set_max_width(if compact { 400.0 } else { 470.0 });
-			if compact {
-				ui
-				. label(
-					RichText::new("Pick 3 different tokens. Hidden from opponents, single use this game.")
-					. size(small)
-					. color(c32(TEXT_DIM)),
-				);
-			} else {
-				ui.label(RichText::new("Pick 3 different tokens. They stay hidden from opponents and each can be used once this game.").size(small).color(c32(TEXT_DIM)));
-			}
-			ui.add_space(if compact { 3.0 } else { 6.0 });
-			let list_height = (viewport[1] - 172.0).max(96.0);
-			egui::ScrollArea::vertical().max_height(list_height).show(ui, |ui| {
-				egui::Grid::new("token_pick_grid").num_columns(2).spacing([6.0, row_spacing]).show(ui, |ui| {
-					for (index, token) in ShiftToken::ALL.iter().enumerate() {
-						let selected = self.pick_selection.contains(token);
-						let label = if selected { format!(
-							"[x] {}",
-							token.name(),
-						) } else { format!("[  ] {}", token.name()) };
-						let text = (
-							RichText::new(label)
-							. size(list_font)
-							. color(if selected { c32(GOLD) } else { c32(CREAM) })
+		let [w, h] = viewport.content_size();
+		let compact = h < 520.0;
+		let font = (w / 70.0).clamp(11.0, 16.0) * if compact { 0.95 } else { 1.0 };
+		let font = if viewport.touch { font.max(13.0) } else { font };
+		let small = (font * 0.85).max(if viewport.touch { 11.5 } else { 9.5 });
+		let list_font = if compact {
+			(font * 0.9).max(if viewport.touch { 13.0 } else { 9.5 })
+		} else {
+			font
+		};
+		let columns = if w < 430.0 { 1 } else { 2 };
+		let row_spacing = if compact { 4.0 } else { 5.0 };
+		let button_height = viewport.touch_height(if compact { 24.0 } else { (font * 2.2).max(28.0) });
+		let selected_count = self.pick_selection.len();
+		let mut lock_clicked = false;
+		let mut send_tokens: Option<[ShiftToken; 3]> = None;
+		{
+			let TableScreen { pick_selection, last_token_clicked, .. } = self;
+			ui::modal_window(
+				ctx,
+				viewport,
+				"Draft your Shift Tokens",
+				470.0,
+				button_height,
+				|ui, body_h| {
+					let description = last_token_clicked.or_else(|| pick_selection.last().copied());
+					if let Some(token) = description {
+						ui.label(RichText::new(token.name()).size(small).strong().color(c32(GOLD)));
+						ui
+						. add(
+							egui::Label::new(
+								RichText::new(token.description()).size(small).color(c32(CREAM)),
+							)
+							. wrap(),
 						);
-						if ui.add_sized(button_size, egui::Button::new(text)).clicked() {
-							self.last_token_clicked = Some(*token);
-							if selected {
-								self.pick_selection.retain(|chosen| chosen != token);
-							} else if self.pick_selection.len() < 3 {
-								self.pick_selection.push(*token);
-							} else {
-								self.pick_selection.remove(0);
-								self.pick_selection.push(*token);
-							}
-						}
-						if index % 2 == 1 {
-							ui.end_row();
-						}
+					} else {
+						ui
+						. add(
+							egui::Label::new(
+								RichText::new(
+									"Pick 3 different tokens. Hidden from opponents, single use this game. Tap a token to read what it does.",
+								)
+								. size(small)
+								. color(c32(TEXT_DIM)),
+							)
+							. wrap(),
+						);
 					}
-				});
-			});
-			ui.add_space(if compact { 2.0 } else { 4.0 });
-			let description = self.last_token_clicked.or_else(|| self.pick_selection.last().copied());
-			if let Some(token) = description {
-				ui.label(RichText::new(token.name()).size(small).strong().color(c32(GOLD)));
-				ui.label(RichText::new(token.description()).size(small).color(c32(CREAM)));
-			} else {
-				ui.label(RichText::new("Tap a token to read what it does.").size(small).color(c32(TEXT_DIM)));
+					ui.add_space(if compact { 3.0 } else { 6.0 });
+					let description_height = if description.is_some() {
+						small * 3.0
+					} else {
+						small * 2.4
+					};
+					let list_height = (body_h - description_height).max(96.0);
+					let button_width = (
+						(ui.available_width() - 6.0 * (columns as f32 - 1.0)) / columns as f32
+					).max(120.0);
+					let button_size = egui::vec2(button_width, button_height);
+					egui::ScrollArea::vertical()
+					. max_height(list_height)
+					. auto_shrink([false, true])
+					. show(ui, |ui| {
+						egui::Grid::new("token_pick_grid")
+						. num_columns(columns)
+						. spacing([6.0, row_spacing])
+						. show(ui, |ui| {
+							for (index, token) in ShiftToken::ALL.iter().enumerate() {
+								let selected = pick_selection.contains(token);
+								let label = if selected {
+									format!("[x] {}", token.name())
+								} else {
+									format!("[  ] {}", token.name())
+								};
+								let text = (
+									RichText::new(label)
+									. size(list_font)
+									. color(if selected { c32(GOLD) } else { c32(CREAM) })
+								);
+								if ui.add_sized(button_size, egui::Button::new(text)).clicked() {
+									*last_token_clicked = Some(*token);
+									if selected {
+										pick_selection.retain(|chosen| chosen != token);
+									} else if pick_selection.len() < 3 {
+										pick_selection.push(*token);
+									} else {
+										pick_selection.remove(0);
+										pick_selection.push(*token);
+									}
+								}
+								if (index + 1) % columns == 0 {
+									ui.end_row();
+								}
+							}
+						});
+					});
+				},
+				|ui| {
+					let width = viewport.fit_width(if compact { 230.0 } else { 260.0 }, 32.0);
+					let ready = selected_count == 3;
+					let label = format!("Lock in ({selected_count}/3)");
+					if (
+						ui
+						. add_enabled(
+							ready,
+							egui::Button::new(RichText::new(label).size(font).strong())
+							. min_size(egui::vec2(width, button_height)),
+						)
+						. clicked()
+					) {
+						lock_clicked = true;
+					}
+				},
+			);
+			if lock_clicked && pick_selection.len() == 3 {
+				send_tokens = Some([pick_selection[0], pick_selection[1], pick_selection[2]]);
 			}
-			ui.add_space(if compact { 3.0 } else { 6.0 });
-			let ready = self.pick_selection.len() == 3;
-			let label = format!("Lock in ({}/3)", self.pick_selection.len());
-			let lock_height = if compact { 24.0 } else { (font * 2.4).max(30.0) };
-			if (
-				ui
-				. add_enabled(
-					ready,
-					egui::Button::new(RichText::new(label).size(font).strong())
-					. min_size(egui::vec2(if compact { 190.0 } else { 200.0 }, lock_height)),
-				)
-				. clicked()
-			) {
-				let tokens = [self.pick_selection[0], self.pick_selection[1], self.pick_selection[2]];
-				self.session.send(Action::PickTokens { tokens });
-			}
-			if self.session.view.your_picked {
-				ui.label(RichText::new("Waiting for the other players...").size(small).color(c32(TEXT_DIM)));
-			}
-		});
+		}
+		if let Some(tokens) = send_tokens {
+			self.session.send(Action::PickTokens { tokens });
+		}
 	}
 
-	fn prime_window(&mut self, ctx: &Context, view: &PlayerView, screen_w: f32) {
+	fn prime_window(&mut self, ctx: &Context, view: &PlayerView, viewport: Viewport) {
 		let dice = match &view.phase {
 			ViewPhase::TokenRoll { dice, .. } => *dice,
 			_ => return,
 		};
-		let font = (screen_w / 70.0).clamp(11.0, 16.0);
-		egui::Window::new("Prime Sabacc")
-		. collapsible(false)
-		. resizable(false)
-		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-		. show(ctx, |ui| {
+		let [w, _] = viewport.content_size();
+		let font = if viewport.touch { (w / 70.0).clamp(12.0, 16.0) } else { (w / 70.0).clamp(11.0, 16.0) };
+		let small = (font * 0.9).max(if viewport.touch { 11.5 } else { 10.0 });
+		let button_height = viewport.button_height(font);
+		let inner_width = viewport.fit_width(470.0, 14.0);
+		let columns = ui::footer_columns(dice.len(), 190.0, inner_width, 8.0);
+		let rows = dice.len().div_ceil(columns);
+		let footer_height = rows as f32 * button_height + (rows.saturating_sub(1)) as f32 * 6.0;
+		let button_width = if columns == 1 {
+			inner_width.min(260.0)
+		} else {
+			((inner_width - 8.0 * (columns as f32 - 1.0)) / columns as f32).clamp(120.0, 210.0)
+		};
+		let mut chosen: Option<u8> = None;
+		ui::modal_window(ctx, viewport, "Prime Sabacc", 470.0, footer_height, |ui, _| {
 			ui
-			. label(
-				RichText::new(
-					"Choose the pair that becomes the best Sabacc until the next reveal (below Pure Sabacc):",
+			. add(
+				egui::Label::new(
+					RichText::new(
+						"Choose the pair that becomes the best Sabacc until the next reveal (below Pure Sabacc):",
+					)
+					. size(small)
+					. color(c32(CREAM)),
 				)
-				. size((font * 0.9).max(10.0))
-				. color(c32(CREAM)),
+				. wrap(),
 			);
-			ui.add_space(6.0);
-			ui.horizontal(|ui| {
+		}, |ui| {
+			ui.horizontal_wrapped(|ui| {
 				for (index, value) in dice.iter().enumerate() {
 					if (
 						ui
@@ -2062,18 +2117,21 @@ impl TableScreen {
 							egui::Button::new(
 								RichText::new(format!("Make {value}/{value} Prime")).size(font).strong(),
 							)
-							. min_size(egui::vec2(170.0, (font * 2.4).max(30.0))),
+							. min_size(egui::vec2(button_width, button_height)),
 						)
 						. clicked()
 					) {
-						self.session.send(Action::ChooseDie { die: index as u8 });
+						chosen = Some(index as u8);
 					}
 				}
 			});
 		});
+		if let Some(die) = chosen {
+			self.session.send(Action::ChooseDie { die });
+		}
 	}
 
-	fn reveal_window(&mut self, ctx: &Context, view: &PlayerView, seats: &[SeatDisplay], screen_w: f32) {
+	fn reveal_window(&mut self, ctx: &Context, view: &PlayerView, seats: &[SeatDisplay], viewport: Viewport) {
 		let _ = seats;
 		let offer = match (&view.phase, view.dice_offer) {
 			(ViewPhase::Reveal, Some(offer)) => offer,
@@ -2082,41 +2140,65 @@ impl TableScreen {
 		if offer.player != view.you {
 			return;
 		}
-		let font = (screen_w / 70.0).clamp(11.0, 16.0);
+		let [w, _] = viewport.content_size();
+		let font = if viewport.touch { (w / 70.0).clamp(12.0, 16.0) } else { (w / 70.0).clamp(11.0, 16.0) };
+		let small = (font * 0.9).max(if viewport.touch { 11.5 } else { 10.0 });
+		let button_height = viewport.button_height(font);
+		let inner_width = viewport.fit_width(470.0, 14.0);
+		let columns = ui::footer_columns(offer.dice.len(), 130.0, inner_width, 8.0);
+		let rows = offer.dice.len().div_ceil(columns);
+		let footer_height = rows as f32 * button_height + (rows.saturating_sub(1)) as f32 * 6.0;
+		let button_width = if columns == 1 {
+			inner_width.min(220.0)
+		} else {
+			((inner_width - 8.0 * (columns as f32 - 1.0)) / columns as f32).clamp(96.0, 140.0)
+		};
 		let own = view.your_hand.map(|hand| hand[offer.family.index()]);
-		egui::Window::new("Imposter roll")
-		. collapsible(false)
-		. resizable(false)
-		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-		. show(ctx, |ui| {
-			let card_label = own.map(|card| card_name(&card)).unwrap_or_else(|| "Imposter".to_string());
+		let card_label = own.map(|card| card_name(&card)).unwrap_or_else(|| "Imposter".to_string());
+		let mut chosen: Option<u8> = None;
+		ui::modal_window(ctx, viewport, "Imposter roll", 470.0, footer_height, |ui, _| {
 			ui
-			. label(
-				RichText::new(format!("Your {card_label} takes one of the rolled values. Pick one:"))
-				. size((font * 0.9).max(10.0))
-				. color(c32(CREAM)),
+			. add(
+				egui::Label::new(
+					RichText::new(format!(
+						"Your {card_label} takes one of the rolled values. Pick one:",
+					))
+					. size(small)
+					. color(c32(CREAM)),
+				)
+				. wrap(),
 			);
-			ui.add_space(6.0);
-			ui.horizontal(|ui| {
+		}, |ui| {
+			ui.horizontal_wrapped(|ui| {
 				for (index, value) in offer.dice.iter().enumerate() {
 					if (
 						ui
 						. add(
 							egui::Button::new(RichText::new(format!("Take {value}")).size(font).strong())
-							. min_size(egui::vec2(120.0, (font * 2.4).max(30.0))),
+							. min_size(egui::vec2(button_width, button_height)),
 						)
 						. clicked()
 					) {
-						self.session.send(Action::ChooseDie { die: index as u8 });
+						chosen = Some(index as u8);
 					}
 				}
 			});
 		});
+		if let Some(die) = chosen {
+			self.session.send(Action::ChooseDie { die });
+		}
 	}
 
-	fn summary_window(&mut self, ctx: &Context, view: &PlayerView, seats: &[SeatDisplay], screen_w: f32) {
-		let font = (screen_w / 78.0).clamp(11.0, 15.0);
-		let small = (font * 0.85).max(10.0);
+	fn summary_window(
+		&mut self,
+		ctx: &Context,
+		view: &PlayerView,
+		seats: &[SeatDisplay],
+		viewport: Viewport,
+	) {
+		let [w, _] = viewport.content_size();
+		let font = if viewport.touch { (w / 78.0).clamp(12.0, 15.0) } else { (w / 78.0).clamp(11.0, 15.0) };
+		let small = (font * 0.85).max(if viewport.touch { 11.5 } else { 10.0 });
 		let Some(summary) = view.last_round.as_ref() else {
 			return;
 		};
@@ -2126,68 +2208,88 @@ impl TableScreen {
 		} else {
 			format!("Round {} complete", summary.round)
 		};
-		egui::Window::new(title)
-		. collapsible(false)
-		. resizable(false)
-		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-		. show(ctx, |ui| {
-			ui.set_min_width(420.0);
-			summary_table(ui, summary, seats, view.you, font, small);
-			ui.add_space(8.0);
-			let effects = summary_effects_text(summary);
-			if !effects.is_empty() {
-				ui.label(RichText::new(effects).size(small).color(c32(TEXT_DIM)));
-			}
-			ui.add_space(6.0);
-			if game_over {
-				if let Some(outcome) = view.outcome.as_ref() {
-					let names: Vec<String> = outcome.winners.iter().map(|id| seat_label_full(
-						view,
-						seats,
-						*id,
-					)).collect();
-					let verb = if outcome.winners.len() == 1 { "wins" } else { "win" };
-					let text = format!(
-						"{} {} the game and the {} credit pot!",
-						names.join(" and "),
-						verb,
-						outcome.credits_pot,
+		let footer_height = viewport.button_height(font);
+		let can_continue = view.can_continue();
+		let host = seats.first().map(|info| info.name.clone()).unwrap_or_else(|| "the host".to_string());
+		let mut continue_clicked = false;
+		let mut back_clicked = false;
+		ui::modal_window(ctx, viewport, title, 580.0, footer_height, |ui, body_h| {
+			ui::scroll_body(ui, body_h, |ui| {
+				summary_table(ui, summary, seats, view.you, font, small);
+				ui.add_space(8.0);
+				let effects = summary_effects_text(summary);
+				if !effects.is_empty() {
+					ui
+					. add(
+						egui::Label::new(RichText::new(effects).size(small).color(c32(TEXT_DIM)))
+						. wrap(),
 					);
-					ui.label(RichText::new(text).size(font).strong().color(c32(GOLD)));
 				}
+				if game_over {
+					if let Some(outcome) = view.outcome.as_ref() {
+						let names: Vec<String> = (
+							outcome
+							. winners
+							. iter()
+							. map(|id| seat_label_full(view, seats, *id))
+							. collect()
+						);
+						let verb = if outcome.winners.len() == 1 { "wins" } else { "win" };
+						let text = format!(
+							"{} {} the game and the {} credit pot!",
+							names.join(" and "),
+							verb,
+							outcome.credits_pot,
+						);
+						ui.add_space(6.0);
+						ui
+						. add(
+							egui::Label::new(RichText::new(text).size(font).strong().color(c32(GOLD)))
+							. wrap(),
+						);
+					}
+				}
+			});
+		}, |ui| {
+			if game_over {
 				if (
 					ui
 					. add(
 						egui::Button::new(RichText::new("Back to main menu").size(font))
-						. min_size(egui::vec2(240.0, (font * 2.4).max(30.0))),
+						. min_size(egui::vec2(viewport.fit_width(260.0, 32.0), footer_height)),
 					)
 					. clicked()
 				) {
-					self.leave_requested = true;
+					back_clicked = true;
 				}
-			} else if view.can_continue() {
+			} else if can_continue {
 				if (
 					ui
 					. add(
 						egui::Button::new(RichText::new("Next round").size(font).strong())
-						. min_size(egui::vec2(240.0, (font * 2.4).max(30.0))),
+						. min_size(egui::vec2(viewport.fit_width(260.0, 32.0), footer_height)),
 					)
 					. clicked()
 				) {
-					self.session.send(Action::Continue);
+					continue_clicked = true;
 				}
 			} else {
-				let host = (
-					seats.first().map(|info| info.name.clone()).unwrap_or_else(|| "the host".to_string())
-				);
 				ui
-				. label(
-					RichText::new(format!("Waiting for {host} to start the next round..."))
-					. size(small)
-					. color(c32(TEXT_DIM)),
+				. add(
+					egui::Label::new(
+						RichText::new(format!("Waiting for {host} to start the next round..."))
+						. size(small)
+						. color(c32(TEXT_DIM)),
+					)
+					. wrap(),
 				);
 			}
 		});
+		if back_clicked {
+			self.leave_requested = true;
+		} else if continue_clicked {
+			self.session.send(Action::Continue);
+		}
 	}
 
 	fn token_panel_window(
@@ -2196,27 +2298,30 @@ impl TableScreen {
 		layout: &Layout,
 		view: &PlayerView,
 		seats: &[SeatDisplay],
+		viewport: Viewport,
 	) {
 		if !self.token_panel {
 			return;
 		}
-		let font = layout.font(14.0).max(10.5);
-		let small = layout.font(11.5).max(9.5);
+		let font = layout.font(14.0).max(if viewport.touch { 13.0 } else { 10.5 });
+		let small = layout.font(11.5).max(if viewport.touch { 11.5 } else { 9.5 });
+		let footer_height = viewport.button_height(font);
+		let connected = self.session.is_connected();
 		let mut close = false;
 		let mut chosen: Option<Action> = None;
-		egui::Window::new("Shift Tokens")
-		. collapsible(false)
-		. resizable(false)
-		. anchor(Align2::LEFT_BOTTOM, [12.0, -12.0])
-		. show(ctx, |ui| {
-			ui.set_max_width(360.0);
-			if view.your_tokens.is_empty() {
-				ui
-				. label(
-					RichText::new("You have no shift tokens left this game.").size(font).color(c32(TEXT_DIM)),
-				);
-			}
-			egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+		ui::sheet_window(ctx, viewport, "Shift Tokens", 360.0, footer_height, |ui, body_h| {
+			ui::scroll_body(ui, body_h, |ui| {
+				if view.your_tokens.is_empty() {
+					ui
+					. add(
+						egui::Label::new(
+							RichText::new("You have no shift tokens left this game.")
+							. size(font)
+							. color(c32(TEXT_DIM)),
+						)
+						. wrap(),
+					);
+				}
 				for token in &view.your_tokens {
 					ui.add_space(4.0);
 					ui.label(RichText::new(format!(
@@ -2224,7 +2329,11 @@ impl TableScreen {
 						token.name(),
 						token.kind().name(),
 					)).size(font).strong().color(c32(GOLD)));
-					ui.label(RichText::new(token.description()).size(small).color(c32(CREAM)));
+					ui
+					. add(
+						egui::Label::new(RichText::new(token.description()).size(small).color(c32(CREAM)))
+						. wrap(),
+					);
 					let actions: Vec<Action> = (
 						view
 						. legal
@@ -2237,7 +2346,7 @@ impl TableScreen {
 						. collect()
 					);
 					if actions.is_empty() {
-						let reason = if !self.session.is_connected() {
+						let reason = if !connected {
 							"unavailable while offline"
 						} else if view.phase == ViewPhase::Turn && view.active == Some(view.you) {
 							if view.turn_token_played {
@@ -2257,14 +2366,16 @@ impl TableScreen {
 								if let Action::PlayToken { target, .. } = &action {
 									let label = match target {
 										None => "Play".to_string(),
-										Some(target) if *target == view.you => "Play on yourself".to_string(),
+										Some(target) if *target == view.you => {
+											"Play on yourself".to_string()
+										}
 										Some(target) => format!("Play on {}", seat_label_full(
 											view,
 											seats,
 											*target,
 										)),
 									};
-									if ui.add(button_text(&label, font)).clicked() {
+									if ui.add(ui::button(label, font, viewport)).clicked() {
 										chosen = Some(action.clone());
 									}
 								}
@@ -2273,8 +2384,8 @@ impl TableScreen {
 					}
 				}
 			});
-			ui.add_space(6.0);
-			if ui.add(button_text("Close", font)).clicked() {
+		}, |ui| {
+			if ui.add(ui::button("Close", font, viewport)).clicked() {
 				close = true;
 			}
 		});
@@ -2286,27 +2397,27 @@ impl TableScreen {
 		}
 	}
 
-	fn rules_window(&mut self, ctx: &Context, layout: &Layout) {
+	fn rules_window(&mut self, ctx: &Context, layout: &Layout, viewport: Viewport) {
 		if !self.show_rules {
 			return;
 		}
-		let font = layout.font(13.0).max(10.5);
-		let small = layout.font(11.5).max(9.5);
+		let font = layout.font(13.0).max(if viewport.touch { 12.5 } else { 10.5 });
+		let small = layout.font(11.5).max(if viewport.touch { 11.5 } else { 9.5 });
+		let footer_height = viewport.button_height(font);
 		let mut close = false;
-		egui::Window::new("Kessel Sabacc rules")
-		. collapsible(false)
-		. resizable(false)
-		. anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-		. show(ctx, |ui| {
-			ui.set_max_width(520.0);
-			egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+		ui::modal_window(ctx, viewport, "Kessel Sabacc rules", 560.0, footer_height, |ui, body_h| {
+			ui::scroll_body(ui, body_h, |ui| {
 				for line in RULES_LINES {
-					ui.label(RichText::new(*line).size(small).color(c32(CREAM)));
+					ui
+					. add(
+						egui::Label::new(RichText::new(*line).size(small).color(c32(CREAM)))
+						. wrap(),
+					);
 					ui.add_space(3.0);
 				}
 			});
-			ui.add_space(6.0);
-			if ui.add(button_text("Close", font)).clicked() {
+		}, |ui| {
+			if ui.add(ui::button("Close", font, viewport)).clicked() {
 				close = true;
 			}
 		});
@@ -3165,35 +3276,83 @@ fn summary_table(
 	font: f32,
 	small: f32,
 ) {
-	egui::Grid::new("summary_grid").num_columns(4).spacing([14.0, 6.0]).striped(true).show(ui, |ui| {
-		ui.label(RichText::new("Player").size(small).color(c32(TEXT_DIM)));
-		ui.label(RichText::new("Hand").size(small).color(c32(TEXT_DIM)));
-		ui.label(RichText::new("Chips").size(small).color(c32(TEXT_DIM)));
-		ui.label(RichText::new("Result").size(small).color(c32(TEXT_DIM)));
-		ui.end_row();
+	let player_name = |id: PlayerId| -> String {
+		if id == you {
+			"YOU".to_string()
+		} else {
+			seats
+			. get(usize::from(id))
+			. map(|info| info.name.clone())
+			. unwrap_or_else(|| format!("Seat {}", id + 1))
+		}
+	};
+	if ui.available_width() < 520.0 {
 		for entry in &summary.players {
-			let name = if entry.player == you {
-				"YOU".to_string()
-			} else {
-				seats
-				. get(usize::from(entry.player))
-				. map(|info| info.name.clone())
-				. unwrap_or_else(|| format!("Seat {}", entry.player + 1))
-			};
+			let name = player_name(entry.player);
 			let name_color = if entry.winner { GOLD } else { CREAM };
-			ui.label(RichText::new(name).size(font).strong().color(c32(name_color)));
-			ui.label(RichText::new(hand_text(&entry.evaluation)).size(small).color(c32(CREAM)));
-			ui.label(RichText::new(format!("{}", entry.chips_after)).size(font).color(c32(CREAM)));
 			let result = if entry.winner {
 				format!("WINNER, +{} pot back", entry.refund)
 			} else {
 				format!("loses pot, -{} tax", entry.tax)
 			};
 			let result_color = if entry.winner { GOOD } else { DANGER };
-			ui.label(RichText::new(result).size(small).color(c32(result_color)));
-			ui.end_row();
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(24, 30, 44, 220))
+			. stroke(egui::Stroke::new(1.0, c32(GOLD_DIM)))
+			. corner_radius(egui::CornerRadius::same(8))
+			. inner_margin(egui::Margin::symmetric(9, 6))
+			. show(ui, |ui| {
+				ui.horizontal_wrapped(|ui| {
+					ui.label(RichText::new(name).size(font).strong().color(c32(name_color)));
+					ui.label(
+						RichText::new(format!("{} chips", entry.chips_after))
+						. size(small)
+						. color(c32(CREAM)),
+					);
+				});
+				ui
+				. add(
+					egui::Label::new(
+						RichText::new(hand_text(&entry.evaluation)).size(small).color(c32(CREAM)),
+					)
+					. wrap(),
+				);
+				ui
+				. add(
+					egui::Label::new(RichText::new(result).size(small).color(c32(result_color)))
+					. wrap(),
+				);
+			});
+			ui.add_space(5.0);
 		}
-	});
+	} else {
+		egui::Grid::new("summary_grid")
+		. num_columns(4)
+		. spacing([14.0, 6.0])
+		. striped(true)
+		. show(ui, |ui| {
+			ui.label(RichText::new("Player").size(small).color(c32(TEXT_DIM)));
+			ui.label(RichText::new("Hand").size(small).color(c32(TEXT_DIM)));
+			ui.label(RichText::new("Chips").size(small).color(c32(TEXT_DIM)));
+			ui.label(RichText::new("Result").size(small).color(c32(TEXT_DIM)));
+			ui.end_row();
+			for entry in &summary.players {
+				let name = player_name(entry.player);
+				let name_color = if entry.winner { GOLD } else { CREAM };
+				ui.label(RichText::new(name).size(font).strong().color(c32(name_color)));
+				ui.label(RichText::new(hand_text(&entry.evaluation)).size(small).color(c32(CREAM)));
+				ui.label(RichText::new(format!("{}", entry.chips_after)).size(font).color(c32(CREAM)));
+				let result = if entry.winner {
+					format!("WINNER, +{} pot back", entry.refund)
+				} else {
+					format!("loses pot, -{} tax", entry.tax)
+				};
+				let result_color = if entry.winner { GOOD } else { DANGER };
+				ui.label(RichText::new(result).size(small).color(c32(result_color)));
+				ui.end_row();
+			}
+		});
+	}
 	ui.add_space(4.0);
 	let eliminated: Vec<String> = (
 		summary

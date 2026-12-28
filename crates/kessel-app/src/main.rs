@@ -11,6 +11,7 @@ mod outline;
 mod paths;
 mod session;
 mod table;
+mod ui;
 
 fn main() -> anyhow::Result<()> {
 	let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

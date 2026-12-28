@@ -39,6 +39,8 @@ use crate::session::seed_from_clock;
 use crate::session::seats_from_lobby;
 use crate::table::SceneOut;
 use crate::table::TableScreen;
+use crate::ui;
+use crate::ui::Viewport;
 
 const BUY_IN_CREDITS: u32 = 100;
 const SOLO_BOT_DELAY_MS: u64 = 600;
@@ -505,15 +507,16 @@ impl App {
 				_ => return,
 			}
 		};
-		let (viewport, raw_input, egui_ctx) = {
+		let (logical_size, raw_input, egui_ctx) = {
 			let Some(gfx) = self.gfx.as_mut() else {
 				return;
 			};
 			let ppp = gfx.egui_ctx.pixels_per_point();
-			let viewport = [gfx.config.width as f32 / ppp, gfx.config.height as f32 / ppp];
+			let size = [gfx.config.width as f32 / ppp, gfx.config.height as f32 / ppp];
 			let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
-			(viewport, raw_input, gfx.egui_ctx.clone())
+			(size, raw_input, gfx.egui_ctx.clone())
 		};
+		let viewport = Viewport::new(logical_size, ui::Insets::default(), touch_ui());
 		let mut out = SceneOut::default();
 		let mut full_output = egui_ctx.run_ui(raw_input, |root| {
 			self.ui(root, &mut out, viewport);
@@ -556,7 +559,7 @@ impl App {
 				multiview_mask: None,
 			});
 			if !out.shapes.is_empty() {
-				gfx.scene.draw(&gfx.device, &gfx.queue, &mut pass, &out.shapes, viewport, ppp);
+				gfx.scene.draw(&gfx.device, &gfx.queue, &mut pass, &out.shapes, logical_size, ppp);
 			}
 		}
 		let user_buffers = (
@@ -611,15 +614,16 @@ impl App {
 		}
 	}
 
-	fn ui(&mut self, root: &mut egui::Ui, out: &mut SceneOut, viewport: [f32; 2]) {
+	fn ui(&mut self, root: &mut egui::Ui, out: &mut SceneOut, viewport: Viewport) {
 		self.pump();
 		let ctx = root.ctx().clone();
 		let now = Instant::now();
-		let (w, h) = (viewport[0], viewport[1]);
+		let [w, _] = viewport.content_size();
 
 		// Menu-style backdrop for everything except the table.
 		if !matches!(self.screen, Screen::Table(_)) {
-			menu_backdrop(&mut out.shapes, w, h, now.duration_since(self.started).as_secs_f32());
+			let [full_w, full_h] = viewport.size;
+			menu_backdrop(&mut out.shapes, full_w, full_h, now.duration_since(self.started).as_secs_f32());
 		}
 
 		let runtime_handle = self.runtime.handle().clone();
@@ -739,9 +743,11 @@ impl App {
 		if let Some((text, at)) = &self.toast {
 			if at.elapsed() < Duration::from_secs(4) {
 				let font = (w / 80.0).clamp(11.0, 15.0);
+				let [offset_x, _] = viewport.content_center_offset();
+				let bottom = -64.0 - viewport.insets.bottom;
 				egui::Area::new(egui::Id::unique("toast"))
 				. order(egui::Order::Tooltip)
-				. anchor(Align2::CENTER_BOTTOM, [0.0, -64.0])
+				. anchor(Align2::CENTER_BOTTOM, [offset_x, bottom])
 				. show(&ctx, |ui| {
 					egui::Frame::new()
 					. fill(Color32::from_rgba_unmultiplied(22, 26, 40, 245))
@@ -853,23 +859,27 @@ fn theme_font(w: f32) -> f32 {
 	(w / 80.0).clamp(11.5, 16.0)
 }
 
+fn touch_ui() -> bool {
+	cfg!(target_os = "android") || std::env::var_os("KESSEL_TOUCH_UI").is_some()
+}
+
 fn menu_screen(
 	ui: &mut egui::Ui,
-	viewport: [f32; 2],
+	viewport: Viewport,
 	display_name: &mut String,
 	prefs_dirty: &mut bool,
 	card_style: &mut CardStyle,
 	go: &mut Option<Screen>,
 ) {
-	let (w, h) = (viewport[0], viewport[1]);
+	let [w, h] = viewport.content_size();
 	let compact = h < 520.0;
 	let title_size = (w * 0.068).clamp(28.0, 64.0).min((h * 0.10).max(24.0));
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	egui::CentralPanel::default()
-	. frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+	. frame(viewport.screen_frame())
 	. show(ui, |ui| {
-		egui::ScrollArea::vertical().show(ui, |ui| {
+		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
 			ui.vertical_centered(|ui| {
 				ui.add_space(if compact { 6.0 } else { (h * 0.09).max(16.0) });
 				ui.label(RichText::new("KESSEL SABACC").size(title_size).strong().color(c32(GOLD)));
@@ -888,13 +898,15 @@ fn menu_screen(
 				. corner_radius(egui::CornerRadius::same(18))
 				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
 				. show(ui, |ui| {
-					let width = (w * 0.36).clamp(250.0, 380.0);
+					let width = viewport.fit_width((w * 0.36).clamp(250.0, 380.0), 30.0);
 					ui.set_width(width);
 					ui.vertical(|ui| {
 						ui.label(RichText::new("Your name").size(small).color(c32(TEXT_DIM)));
+						let input_height = viewport.touch_height((font * 1.9).max(26.0));
 						if (
 							ui
-							. add(
+							. add_sized(
+								[width, input_height],
 								egui::TextEdit::singleline(display_name)
 								. desired_width(width)
 								. font(egui::FontId::proportional(font)),
@@ -904,7 +916,9 @@ fn menu_screen(
 							*prefs_dirty = true;
 						}
 						ui.add_space(if compact { 6.0 } else { 12.0 });
-						let height = (font * 2.5).max(if compact { 27.0 } else { 32.0 });
+						let height = viewport.touch_height(
+							(font * 2.5).max(if compact { 27.0 } else { 32.0 }),
+						);
 						if (
 							ui
 							. add(
@@ -976,7 +990,7 @@ fn menu_screen(
 					ui.add_space(12.0);
 					ui
 					. label(
-						RichText::new("v0.1 Windows preview  -  touch-ready layout, built for Android later")
+						RichText::new("v0.1  -  desktop and Android  -  touch-ready tables")
 						. size(small)
 						. color(c32(TEXT_DIM)),
 					);
@@ -988,7 +1002,7 @@ fn menu_screen(
 
 fn setup_screen(
 	ui: &mut egui::Ui,
-	viewport: [f32; 2],
+	viewport: Viewport,
 	setup: &mut SetupState,
 	title: &str,
 	start_label: &str,
@@ -996,15 +1010,15 @@ fn setup_screen(
 	back: &mut bool,
 	solo: bool,
 ) {
-	let (w, h) = (viewport[0], viewport[1]);
+	let [w, h] = viewport.content_size();
 	let compact = h < 560.0;
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	let title_size = (w * 0.04).clamp(22.0, 40.0).min((h * 0.085).max(22.0));
 	egui::CentralPanel::default()
-	. frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+	. frame(viewport.screen_frame())
 	. show(ui, |ui| {
-		egui::ScrollArea::vertical().show(ui, |ui| {
+		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
 			ui.vertical_centered(|ui| {
 				ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
 				ui.label(RichText::new(title).size(title_size).strong().color(c32(GOLD)));
@@ -1015,7 +1029,7 @@ fn setup_screen(
 				. corner_radius(egui::CornerRadius::same(18))
 				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
 				. show(ui, |ui| {
-					let width = (w * 0.42).clamp(290.0, 470.0);
+					let width = viewport.fit_width((w * 0.42).clamp(290.0, 470.0), 24.0);
 					ui.set_width(width);
 					ui.vertical(|ui| {
 						if !compact {
@@ -1026,23 +1040,46 @@ fn setup_screen(
 							}
 							ui.add_space(8.0);
 						}
-						ui.horizontal(|ui| {
+						ui.horizontal_wrapped(|ui| {
 							ui.label(RichText::new("Players").size(font).strong());
 							for value in [2u8, 3, 4] {
-								let text = RichText::new(value.to_string()).size(font);
-								if ui.selectable_value(&mut setup.seats, value, text).clicked() {}
+								if (
+									ui
+									. add(ui::choice_button(
+										setup.seats == value,
+										value.to_string(),
+										font,
+										viewport,
+									))
+									. clicked()
+								) {
+									setup.seats = value;
+								}
 							}
 						});
-						ui.horizontal(|ui| {
+						ui.horizontal_wrapped(|ui| {
 							ui.label(RichText::new("Starting chips").size(font).strong());
 							for value in 4u8..=8 {
-								let text = RichText::new(value.to_string()).size(font);
-								if ui.selectable_value(&mut setup.chips, value, text).clicked() {}
+								if (
+									ui
+									. add(ui::choice_button(
+										setup.chips == value,
+										value.to_string(),
+										font,
+										viewport,
+									))
+									. clicked()
+								) {
+									setup.chips = value;
+								}
 							}
 						});
-						ui.checkbox(
-							&mut setup.early_reveal,
-							RichText::new("Early reveal if everyone stands").size(font),
+						ui.add_sized(
+							[width, viewport.touch_height(22.0)],
+							egui::Checkbox::new(
+								&mut setup.early_reveal,
+								RichText::new("Early reveal if everyone stands").size(font),
+							),
 						);
 						if !compact {
 							ui.label(RichText::new("Variant: if all players choose Stand through one full turn cycle with no draw in between, the round reveals immediately. Forced Stands count.").size(small).color(c32(TEXT_DIM)));
@@ -1050,7 +1087,9 @@ fn setup_screen(
 							ui.label(RichText::new(format!("Buy-in: {} credits per seat, paid to the game winner (cosmetic). 16 shift tokens, pick 3, single use.", BUY_IN_CREDITS)).size(small).color(c32(TEXT_DIM)));
 						}
 						ui.add_space(if compact { 6.0 } else { 12.0 });
-						let height = (font * 2.5).max(if compact { 27.0 } else { 32.0 });
+						let height = viewport.touch_height(
+							(font * 2.5).max(if compact { 27.0 } else { 32.0 }),
+						);
 						if (
 							ui
 							. add(
@@ -1081,12 +1120,12 @@ fn setup_screen(
 
 fn lobby_ui(
 	ui: &mut egui::Ui,
-	viewport: [f32; 2],
+	viewport: Viewport,
 	lobby: &mut HostLobby,
 	leave: &mut bool,
 	toast: &mut Option<String>,
 ) {
-	let (w, h) = (viewport[0], viewport[1]);
+	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	let title_size = (w * 0.038).clamp(22.0, 38.0);
@@ -1094,10 +1133,10 @@ fn lobby_ui(
 	let mut changed = false;
 	let mut handled_requests: Vec<u64> = Vec::new();
 	egui::CentralPanel::default()
-	. frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+	. frame(viewport.screen_frame())
 	. show(ui, |ui| {
 		ui.vertical_centered(|ui| {
-			ui.add_space((h * 0.035).max(10.0));
+			ui.add_space((h * 0.025).max(6.0));
 			ui.label(RichText::new("Hosting a table").size(title_size).strong().color(c32(GOLD)));
 			ui.add_space(8.0);
 			let Some(state) = lobby.lobby.as_ref() else {
@@ -1109,20 +1148,24 @@ fn lobby_ui(
 				);
 				return;
 			};
-			egui::ScrollArea::vertical().max_height(h - 80.0).show(ui, |ui| {
+			let list_height = (h - 72.0).max(120.0);
+			egui::ScrollArea::vertical()
+			. max_height(list_height)
+			. auto_shrink([false, true])
+			. show(ui, |ui| {
 				egui::Frame::new()
 				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
 				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
 				. corner_radius(egui::CornerRadius::same(18))
-				. inner_margin(egui::Margin::same(20))
+				. inner_margin(egui::Margin::same(if viewport.touch { 12 } else { 20 }))
 				. show(ui, |ui| {
-					let width = (w * 0.56).clamp(300.0, 640.0);
+					let width = viewport.fit_width((w * 0.56).clamp(300.0, 640.0), 24.0);
 					ui.set_width(width);
 					ui.vertical(|ui| {
 						// Invite code.
-						ui.horizontal(|ui| {
+						ui.horizontal_wrapped(|ui| {
 							ui.label(RichText::new("Invite code").size(font).strong().color(c32(GOLD)));
-							if ui.button(RichText::new("Copy invite").size(font)).clicked() {
+							if ui.add(ui::button("Copy invite", font, viewport)).clicked() {
 								let text = state.invite.clone();
 								ui.ctx().copy_text(text);
 								*toast = Some("Invite code copied to the clipboard.".to_string());
@@ -1170,17 +1213,18 @@ fn lobby_ui(
 									for seat in &open_seats {
 										if (
 											ui
-											. button(
-												RichText::new(format!("Admit to seat {}", seat + 1))
-												. size(small),
-											)
+											. add(ui::button(
+												format!("Admit to seat {}", seat + 1),
+												small,
+												viewport,
+											))
 											. clicked()
 										) {
 											lobby.handle.approve_join(request.request_id, *seat);
 											handled_requests.push(request.request_id);
 										}
 									}
-									if ui.button(RichText::new("Decline").size(small)).clicked() {
+									if ui.add(ui::button("Decline", small, viewport)).clicked() {
 										lobby.handle.reject_join(request.request_id);
 										handled_requests.push(request.request_id);
 									}
@@ -1192,7 +1236,7 @@ fn lobby_ui(
 						// Seats.
 						ui.label(RichText::new("Seats").size(font).strong().color(c32(GOLD)));
 						for (index, seat) in state.seats.iter().enumerate() {
-							ui.horizontal(|ui| {
+							ui.horizontal_wrapped(|ui| {
 								let (kind_text, color) = match seat.kind {
 									SeatKind::Human => (
 										if seat.connected {
@@ -1221,7 +1265,7 @@ fn lobby_ui(
 										SeatKind::Open => "Fill with bot",
 										SeatKind::Human => "Remove player",
 									};
-									if ui.button(RichText::new(label).size(small)).clicked() {
+									if ui.add(ui::button(label, small, viewport)).clicked() {
 										let choice = if seat.kind == SeatKind::Bot {
 											SeatChoice::Open
 										} else {
@@ -1237,15 +1281,17 @@ fn lobby_ui(
 						ui.add_space(8.0);
 
 						// Table settings.
-						ui.horizontal(|ui| {
+						ui.horizontal_wrapped(|ui| {
 							ui.label(RichText::new("Starting chips").size(font).strong());
 							for value in 4u8..=8 {
 								if (
 									ui
-									. selectable_label(
+									. add(ui::choice_button(
 										state.config.starting_chips == value,
-										RichText::new(value.to_string()).size(font),
-									)
+										value.to_string(),
+										font,
+										viewport,
+									))
 									. clicked()
 									&& state.config.starting_chips != value
 								) {
@@ -1257,9 +1303,12 @@ fn lobby_ui(
 						let mut early = state.config.early_reveal_on_all_stand;
 						if (
 							ui
-							. checkbox(
-								&mut early,
-								RichText::new("Early reveal if everyone stands").size(font),
+							. add_sized(
+								[width, viewport.touch_height(22.0)],
+								egui::Checkbox::new(
+									&mut early,
+									RichText::new("Early reveal if everyone stands").size(font),
+								),
 							)
 							. changed()
 						) {
@@ -1268,8 +1317,8 @@ fn lobby_ui(
 						}
 						ui.label(RichText::new("Start when every seat is either a bot or a connected player. Join requests can be admitted to open seats.").size(small).color(c32(TEXT_DIM)));
 						ui.add_space(12.0);
-						ui.horizontal(|ui| {
-							let height = (font * 2.7).max(32.0);
+						ui.horizontal_wrapped(|ui| {
+							let height = viewport.touch_height((font * 2.7).max(32.0));
 							if (
 								ui
 								. add(
@@ -1307,167 +1356,179 @@ fn lobby_ui(
 
 fn join_ui(
 	ui: &mut egui::Ui,
-	viewport: [f32; 2],
+	viewport: Viewport,
 	join: &mut JoinScreen,
 	back: &mut bool,
 	join_now: &mut bool,
 ) {
-	let (w, h) = (viewport[0], viewport[1]);
+	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	let title_size = (w * 0.04).clamp(24.0, 40.0);
+	let compact = h < 520.0;
 	egui::CentralPanel::default()
-	. frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+	. frame(viewport.screen_frame())
 	. show(ui, |ui| {
-		ui.vertical_centered(|ui| {
-			ui.add_space((h * 0.08).max(12.0));
-			ui.label(RichText::new("Join a game").size(title_size).strong().color(c32(GOLD)));
-			ui.add_space(14.0);
-			egui::Frame::new()
-			. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
-			. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
-			. corner_radius(egui::CornerRadius::same(18))
-			. inner_margin(egui::Margin::same(22))
-			. show(ui, |ui| {
-				let width = (w * 0.46).clamp(290.0, 520.0);
-				ui.set_width(width);
-				ui.vertical(|ui| {
-					ui
-					. label(
-						RichText::new("Paste the invite code the host sent you.")
-						. size(font)
-						. color(c32(CREAM)),
-					);
-					ui
-					. add(
-						egui::TextEdit::singleline(&mut join.invite)
-						. desired_width(width)
-						. font(egui::FontId::monospace(font)),
-					);
-					ui.label(RichText::new("It starts with  kessel2:  and is a long string of letters, digits and dashes. Paste it exactly as copied.").size(small).color(c32(TEXT_DIM)));
-					ui.add_space(8.0);
-					if let Some(error) = join.error.as_ref() {
-						ui.label(RichText::new(error).size(font).color(c32(DANGER)));
-						ui.add_space(4.0);
-					}
-					let height = (font * 2.7).max(32.0);
-					let busy = join.client.is_some();
-					let can_join = !busy && !join.invite.trim().is_empty();
-					if (
+		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+			ui.vertical_centered(|ui| {
+				ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
+				ui.label(RichText::new("Join a game").size(title_size).strong().color(c32(GOLD)));
+				ui.add_space(if compact { 8.0 } else { 14.0 });
+				egui::Frame::new()
+				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
+				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+				. corner_radius(egui::CornerRadius::same(18))
+				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
+				. show(ui, |ui| {
+					let width = viewport.fit_width((w * 0.46).clamp(290.0, 520.0), 24.0);
+					ui.set_width(width);
+					ui.vertical(|ui| {
 						ui
-						. add_enabled(
-							can_join,
-							egui::Button::new(RichText::new("Join").size(font * 1.05).strong())
-							. min_size(egui::vec2(width, height)),
-						)
-						. clicked()
-					) {
-						*join_now = true;
-					}
-					if busy {
-						ui.horizontal(|ui| {
-							ui.spinner();
+						. label(
+							RichText::new("Paste the invite code the host sent you.")
+							. size(font)
+							. color(c32(CREAM)),
+						);
+						let input_height = viewport.touch_height((font * 1.9).max(26.0));
+						ui
+						. add_sized(
+							[width, input_height],
+							egui::TextEdit::singleline(&mut join.invite)
+							. desired_width(width)
+							. font(egui::FontId::monospace(font)),
+						);
+						ui.label(RichText::new("It starts with  kessel2:  and is a long string of letters, digits and dashes. Paste it exactly as copied.").size(small).color(c32(TEXT_DIM)));
+						ui.add_space(8.0);
+						if let Some(error) = join.error.as_ref() {
+							ui.label(RichText::new(error).size(font).color(c32(DANGER)));
+							ui.add_space(4.0);
+						}
+						let height = viewport.touch_height((font * 2.7).max(32.0));
+						let busy = join.client.is_some();
+						let can_join = !busy && !join.invite.trim().is_empty();
+						if (
 							ui
-							. label(
-								RichText::new("Contacting the host... waiting for them to admit you.")
-								. size(font)
-								. color(c32(TEXT_DIM)),
-							);
-						});
-					}
-					ui.add_space(6.0);
-					if (
-						ui
-						. add(
-							egui::Button::new(RichText::new("Back").size(font))
-							. min_size(egui::vec2(width, height)),
-						)
-						. clicked()
-					) {
-						*back = true;
-					}
+							. add_enabled(
+								can_join,
+								egui::Button::new(RichText::new("Join").size(font * 1.05).strong())
+								. min_size(egui::vec2(width, height)),
+							)
+							. clicked()
+						) {
+							*join_now = true;
+						}
+						if busy {
+							ui.horizontal_wrapped(|ui| {
+								ui.spinner();
+								ui
+								. label(
+									RichText::new("Contacting the host... waiting for them to admit you.")
+									. size(font)
+									. color(c32(TEXT_DIM)),
+								);
+							});
+						}
+						ui.add_space(6.0);
+						if (
+							ui
+							. add(
+								egui::Button::new(RichText::new("Back").size(font))
+								. min_size(egui::vec2(width, height)),
+							)
+							. clicked()
+						) {
+							*back = true;
+						}
+					});
 				});
 			});
 		});
 	});
 }
 
-fn client_lobby_ui(ui: &mut egui::Ui, viewport: [f32; 2], lobby: &mut ClientLobby, leave: &mut bool) {
-	let (w, h) = (viewport[0], viewport[1]);
+fn client_lobby_ui(ui: &mut egui::Ui, viewport: Viewport, lobby: &mut ClientLobby, leave: &mut bool) {
+	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	let title_size = (w * 0.04).clamp(24.0, 40.0);
+	let compact = h < 520.0;
 	egui::CentralPanel::default()
-	. frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+	. frame(viewport.screen_frame())
 	. show(ui, |ui| {
-		ui.vertical_centered(|ui| {
-			ui.add_space((h * 0.08).max(12.0));
-			ui.label(RichText::new("Waiting for the host").size(title_size).strong().color(c32(GOLD)));
-			ui.add_space(14.0);
-			egui::Frame::new()
-			. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
-			. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
-			. corner_radius(egui::CornerRadius::same(18))
-			. inner_margin(egui::Margin::same(22))
-			. show(ui, |ui| {
-				let width = (w * 0.46).clamp(280.0, 520.0);
-				ui.set_width(width);
-				ui.vertical(|ui| {
-					if let Some(state) = lobby.lobby.as_ref() {
-						ui.label(RichText::new(format!(
-							"You were admitted by {}. The game starts as soon as the host presses Start Game.",
-							state.host_name,
-						)).size(font).color(c32(CREAM)));
-						ui.add_space(8.0);
-						for (index, seat) in state.seats.iter().enumerate() {
-							let (kind_text, color) = match seat.kind {
-								SeatKind::Human => (
-									if seat.connected { "ready".to_string() } else { "offline".to_string() },
-									if seat.connected { GOOD } else { DANGER },
-								),
-								SeatKind::Bot => ("bot".to_string(), TEXT_DIM),
-								SeatKind::Open => ("open seat".to_string(), GOLD),
-							};
+		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+			ui.vertical_centered(|ui| {
+				ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
+				ui.label(RichText::new("Waiting for the host").size(title_size).strong().color(c32(GOLD)));
+				ui.add_space(if compact { 8.0 } else { 14.0 });
+				egui::Frame::new()
+				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
+				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+				. corner_radius(egui::CornerRadius::same(18))
+				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
+				. show(ui, |ui| {
+					let width = viewport.fit_width((w * 0.46).clamp(280.0, 520.0), 24.0);
+					ui.set_width(width);
+					ui.vertical(|ui| {
+						if let Some(state) = lobby.lobby.as_ref() {
 							ui.label(RichText::new(format!(
-								"Seat {}: {} ({})",
-								index + 1,
-								if seat.name.is_empty() {
-									"empty".to_string()
-								} else {
-									seat.name.clone()
-								},
-								kind_text,
-							)).size(font).color(c32(color)));
+								"You were admitted by {}. The game starts as soon as the host presses Start Game.",
+								state.host_name,
+							)).size(font).color(c32(CREAM)));
+							ui.add_space(8.0);
+							for (index, seat) in state.seats.iter().enumerate() {
+								let (kind_text, color) = match seat.kind {
+									SeatKind::Human => (
+										if seat.connected {
+										"ready".to_string()
+									} else {
+										"offline".to_string()
+									},
+										if seat.connected { GOOD } else { DANGER },
+									),
+									SeatKind::Bot => ("bot".to_string(), TEXT_DIM),
+									SeatKind::Open => ("open seat".to_string(), GOLD),
+								};
+								ui.label(RichText::new(format!(
+									"Seat {}: {} ({})",
+									index + 1,
+									if seat.name.is_empty() {
+										"empty".to_string()
+									} else {
+										seat.name.clone()
+									},
+									kind_text,
+								)).size(font).color(c32(color)));
+							}
+						} else {
+							ui.horizontal_wrapped(|ui| {
+								ui.spinner();
+								ui
+								. label(
+									RichText::new("Admitted! Receiving the lobby...")
+									. size(font)
+									. color(c32(TEXT_DIM)),
+								);
+							});
 						}
-					} else {
-						ui.horizontal(|ui| {
-							ui.spinner();
+						ui.add_space(10.0);
+						if let Some(status) = lobby.status.as_ref() {
+							ui.label(RichText::new(status).size(font).color(c32(DANGER)));
+							ui.add_space(6.0);
+						}
+						ui.label(RichText::new("If you lose connection, the app reconnects to the same seat automatically while the host keeps the table open.").size(small).color(c32(TEXT_DIM)));
+						ui.add_space(12.0);
+						let height = viewport.touch_height((font * 2.7).max(32.0));
+						if (
 							ui
-							. label(
-								RichText::new("Admitted! Receiving the lobby...")
-								. size(font)
-								. color(c32(TEXT_DIM)),
-							);
-						});
-					}
-					ui.add_space(10.0);
-					if let Some(status) = lobby.status.as_ref() {
-						ui.label(RichText::new(status).size(font).color(c32(DANGER)));
-						ui.add_space(6.0);
-					}
-					ui.label(RichText::new("If you lose connection, the app reconnects to the same seat automatically while the host keeps the table open.").size(small).color(c32(TEXT_DIM)));
-					ui.add_space(12.0);
-					let height = (font * 2.7).max(32.0);
-					if (
-						ui
-						. add(
-							egui::Button::new(RichText::new("Leave table").size(font))
-							. min_size(egui::vec2(width, height)),
-						)
-						. clicked()
-					) {
-						*leave = true;
-					}
+							. add(
+								egui::Button::new(RichText::new("Leave table").size(font))
+								. min_size(egui::vec2(width, height)),
+							)
+							. clicked()
+						) {
+							*leave = true;
+						}
+					});
 				});
 			});
 		});
