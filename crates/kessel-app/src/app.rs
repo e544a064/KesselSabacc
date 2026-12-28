@@ -28,8 +28,11 @@ use kessel_render::Shape;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::dpi::PhysicalSize;
+use winit::event::ElementState;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::Key;
+use winit::keyboard::NamedKey;
 use winit::window::Window;
 use winit::window::WindowId;
 
@@ -335,6 +338,42 @@ impl App {
 		}
 	}
 
+	fn handle_back(&mut self, event_loop: &ActiveEventLoop) {
+		let mut to_menu = false;
+		let mut exit = false;
+		match &mut self.screen {
+			Screen::Menu => {
+				if !self.platform.move_task_to_back() {
+					exit = true;
+				}
+			}
+			Screen::SoloSetup(_) | Screen::HostSetup(_) => to_menu = true,
+			Screen::HostLobby(lobby) => {
+				lobby.handle.shutdown();
+				to_menu = true;
+			}
+			Screen::Join(join) => {
+				if let Some(client) = &join.client {
+					client.shutdown();
+				}
+				to_menu = true;
+			}
+			Screen::ClientLobby(lobby) => {
+				lobby.handle.shutdown();
+				to_menu = true;
+			}
+			Screen::Table(table) => table.handle_back(),
+		}
+		if exit {
+			self.shutdown_sessions();
+			self.save_name_if_dirty();
+			event_loop.exit();
+		}
+		if to_menu {
+			self.screen = Screen::Menu;
+		}
+	}
+
 	fn shutdown_sessions(&mut self) {
 		match &self.screen {
 			Screen::Table(table) => table.shutdown(),
@@ -636,6 +675,7 @@ impl App {
 		let runtime_handle = self.runtime.handle().clone();
 		let identity = self.identity.clone();
 		let display_name = self.display_name.clone();
+		let platform = self.platform.clone();
 		let mut next_screen: Option<Screen> = None;
 		let mut toast: Option<String> = None;
 		let style_before = self.card_style;
@@ -696,7 +736,7 @@ impl App {
 			}
 			Screen::HostLobby(lobby) => {
 				let mut leave = false;
-				lobby_ui(root, viewport, lobby, &mut leave, &mut toast);
+				lobby_ui(root, viewport, lobby, &mut leave, &mut toast, &platform);
 				if leave {
 					lobby.handle.shutdown();
 					next_screen = Some(Screen::Menu);
@@ -705,7 +745,7 @@ impl App {
 			Screen::Join(join) => {
 				let mut back = false;
 				let mut join_now = false;
-				join_ui(root, viewport, join, &mut back, &mut join_now);
+				join_ui(root, viewport, join, &mut back, &mut join_now, &platform);
 				if back {
 					if let Some(client) = &join.client {
 						client.shutdown();
@@ -804,6 +844,16 @@ impl ApplicationHandler for App {
 			WindowEvent::CloseRequested => {
 				self.shutdown_sessions();
 				event_loop.exit();
+			}
+			WindowEvent::KeyboardInput { event, .. } => {
+				let back = (
+					event.state == ElementState::Pressed
+					&& !event.repeat
+					&& matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
+				);
+				if back {
+					self.handle_back(event_loop);
+				}
 			}
 			WindowEvent::Resized(size) => {
 				gfx.resize(size);
@@ -1139,6 +1189,7 @@ fn lobby_ui(
 	lobby: &mut HostLobby,
 	leave: &mut bool,
 	toast: &mut Option<String>,
+	platform: &Platform,
 ) {
 	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
@@ -1182,7 +1233,11 @@ fn lobby_ui(
 							ui.label(RichText::new("Invite code").size(font).strong().color(c32(GOLD)));
 							if ui.add(ui::button("Copy invite", font, viewport)).clicked() {
 								let text = state.invite.clone();
-								ui.ctx().copy_text(text);
+								if platform.has_native_clipboard() {
+									platform.copy_text(&text);
+								} else {
+									ui.ctx().copy_text(text);
+								}
 								*toast = Some("Invite code copied to the clipboard.".to_string());
 							}
 						});
@@ -1375,6 +1430,7 @@ fn join_ui(
 	join: &mut JoinScreen,
 	back: &mut bool,
 	join_now: &mut bool,
+	platform: &Platform,
 ) {
 	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
@@ -1413,6 +1469,30 @@ fn join_ui(
 							. font(egui::FontId::monospace(font)),
 						);
 						ui.label(RichText::new("It starts with  kessel2:  and is a long string of letters, digits and dashes. Paste it exactly as copied.").size(small).color(c32(TEXT_DIM)));
+						if platform.has_native_clipboard() {
+							ui.add_space(6.0);
+							let height = viewport.touch_height((font * 2.2).max(30.0));
+							if (
+								ui
+								. add(
+									egui::Button::new(
+										RichText::new("Paste invite from clipboard").size(font),
+									)
+									. min_size(egui::vec2(width, height)),
+								)
+								. clicked()
+							) {
+								match platform.paste_text() {
+									Some(text) if !text.trim().is_empty() => {
+										join.invite = text.trim().to_string();
+										join.error = None;
+									}
+									_ => {
+										join.error = Some("Clipboard is empty or unavailable.".to_string());
+									}
+								}
+							}
+						}
 						ui.add_space(8.0);
 						if let Some(error) = join.error.as_ref() {
 							ui.label(RichText::new(error).size(font).color(c32(DANGER)));

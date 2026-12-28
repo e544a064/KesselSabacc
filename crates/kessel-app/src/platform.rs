@@ -23,6 +23,20 @@ impl Platform {
 	pub fn show_fatal_error(&self, title: &str, message: &str) {
 		eprintln!("{title}: {message}");
 	}
+
+	pub fn has_native_clipboard(&self) -> bool {
+		false
+	}
+
+	pub fn copy_text(&self, _text: &str) {}
+
+	pub fn paste_text(&self) -> Option<String> {
+		None
+	}
+
+	pub fn move_task_to_back(&self) -> bool {
+		false
+	}
 }
 
 #[cfg(target_os = "android")]
@@ -117,6 +131,74 @@ impl Platform {
 			right: right as f32 / scale,
 			bottom: bottom as f32 / scale,
 		}
+	}
+
+	pub fn has_native_clipboard(&self) -> bool {
+		true
+	}
+
+	pub fn copy_text(&self, text: &str) {
+		let _ = self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let text = env.new_string(text).ok()?;
+			let result = env.call_static_method(
+				class,
+				"setClipboard",
+				"(Landroid/app/Activity;Ljava/lang/String;)V",
+				&[
+					jni::objects::JValue::Object(&activity),
+					jni::objects::JValue::Object(&text),
+				],
+			);
+			if result.is_err() {
+				let _ = env.exception_clear();
+			}
+			Some(())
+		});
+	}
+
+	pub fn paste_text(&self) -> Option<String> {
+		self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let value = (
+				env
+				. call_static_method(
+					class,
+					"getClipboard",
+					"(Landroid/app/Activity;)Ljava/lang/String;",
+					&[jni::objects::JValue::Object(&activity)],
+				)
+				. ok()?
+				. l()
+				. ok()?
+			);
+			if value.is_null() {
+				return None;
+			}
+			let text = jni::objects::JString::from(value);
+			let text: String = env.get_string(&text).ok()?.into();
+			Some(text)
+		})
+	}
+
+	pub fn move_task_to_back(&self) -> bool {
+		let _ = self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let result = env.call_static_method(
+				class,
+				"moveTaskToBack",
+				"(Landroid/app/Activity;)V",
+				&[jni::objects::JValue::Object(&activity)],
+			);
+			if result.is_err() {
+				let _ = env.exception_clear();
+			}
+			Some(())
+		});
+		true
 	}
 
 	pub fn show_fatal_error(&self, title: &str, message: &str) {

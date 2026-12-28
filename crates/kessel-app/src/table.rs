@@ -326,6 +326,7 @@ pub struct SceneOut {
 pub struct TableScreen {
 	pub session: TableSession,
 	pub leave_requested: bool,
+	leave_confirm: bool,
 	token_panel: bool,
 	show_rules: bool,
 	pick_selection: Vec<ShiftToken>,
@@ -354,6 +355,7 @@ impl TableScreen {
 		TableScreen {
 			session,
 			leave_requested: false,
+			leave_confirm: false,
 			token_panel: false,
 			show_rules: false,
 			pick_selection: Vec::new(),
@@ -388,6 +390,24 @@ impl TableScreen {
 			TableKind::Host(handle) => handle.shutdown(),
 			TableKind::Client(handle) => handle.shutdown(),
 		}
+	}
+
+	pub fn handle_back(&mut self) {
+		if self.leave_confirm {
+			self.leave_confirm = false;
+		} else if self.token_panel {
+			self.token_panel = false;
+		} else if self.show_rules {
+			self.show_rules = false;
+		} else {
+			self.request_leave();
+		}
+	}
+
+	fn request_leave(&mut self) {
+		self.token_panel = false;
+		self.show_rules = false;
+		self.leave_confirm = true;
 	}
 
 	pub fn render(
@@ -436,7 +456,7 @@ impl TableScreen {
 		);
 		let summary_modal = matches!(phase, ViewPhase::RoundEnd | ViewPhase::GameOver);
 		let modal_open = pick_modal || roll_modal || reveal_modal || summary_modal;
-		let overlays_open = modal_open || self.token_panel || self.show_rules;
+		let overlays_open = modal_open || self.token_panel || self.show_rules || self.leave_confirm;
 
 		if discard_active {
 			if self.discard_arrival.is_none() {
@@ -579,7 +599,7 @@ impl TableScreen {
 		self.action_area(ctx, &layout, &view, &seats);
 		self.status_banner(ctx, &layout);
 		self.host_takeover_buttons(ctx, &layout, &seats);
-		if !modal_open {
+		if !modal_open && !self.leave_confirm {
 			self.token_panel_window(ctx, &layout, &view, &seats, viewport);
 			self.rules_window(ctx, &layout, viewport);
 		}
@@ -594,6 +614,9 @@ impl TableScreen {
 		}
 		if summary_modal {
 			self.summary_window(ctx, &view, &seats, viewport);
+		}
+		if self.leave_confirm {
+			self.leave_confirm_window(ctx, viewport);
 		}
 		if connected && !overlays_open {
 			self.pile_hover_callout(ctx, &layout, &view);
@@ -1791,7 +1814,7 @@ impl TableScreen {
 						)
 						. clicked()
 					) {
-						self.leave_requested = true;
+						self.request_leave();
 					}
 				});
 			});
@@ -1858,7 +1881,7 @@ impl TableScreen {
 					self.token_panel = false;
 				}
 				if ui.add(button("Leave")).clicked() {
-					self.leave_requested = true;
+					self.request_leave();
 				}
 			});
 		});
@@ -2268,6 +2291,72 @@ impl TableScreen {
 		});
 	}
 	// ---- windows -----------------------------------------------------------------
+
+	fn leave_confirm_window(&mut self, ctx: &Context, viewport: Viewport) {
+		let [w, _] = viewport.content_size();
+		let font = (w / 78.0).clamp(12.0, 15.0).max(if viewport.touch { 13.0 } else { 11.0 });
+		let small = (font * 0.85).max(if viewport.touch { 11.5 } else { 10.0 });
+		let button_height = viewport.button_height(font);
+		let inner_width = viewport.fit_width(420.0, 14.0);
+		let button_width = ((inner_width - 8.0) * 0.5).max(80.0);
+		let mut stay = false;
+		let mut leave = false;
+		ui::modal_window(ctx, viewport, "Leave table?", 420.0, button_height, |ui, body_h| {
+			ui::scroll_body(ui, body_h, |ui| {
+				ui
+				. add(
+					egui::Label::new(
+						RichText::new("Leave this table and return to the main menu?")
+						. size(font)
+						. color(c32(CREAM)),
+					)
+					. wrap(),
+				);
+				ui.add_space(4.0);
+				ui
+				. add(
+					egui::Label::new(
+						RichText::new(
+							"An online table closes for you; if you are the host, the whole table shuts down.",
+						)
+						. size(small)
+						. color(c32(TEXT_DIM)),
+					)
+					. wrap(),
+				);
+			});
+		}, |ui| {
+			ui.horizontal(|ui| {
+				ui.spacing_mut().item_spacing.x = 8.0;
+				if (
+					ui
+					. add(
+						egui::Button::new(RichText::new("Stay").size(font))
+						. min_size(egui::vec2(button_width, button_height)),
+					)
+					. clicked()
+				) {
+					stay = true;
+				}
+				if (
+					ui
+					. add(
+						egui::Button::new(RichText::new("Leave table").size(font).strong())
+						. min_size(egui::vec2(button_width, button_height)),
+					)
+					. clicked()
+				) {
+					leave = true;
+				}
+			});
+		});
+		if stay {
+			self.leave_confirm = false;
+		} else if leave {
+			self.leave_confirm = false;
+			self.leave_requested = true;
+		}
+	}
 
 	fn token_pick_window(&mut self, ctx: &Context, view: &PlayerView, viewport: Viewport) {
 		let _ = view;

@@ -2,6 +2,9 @@ package com.kesselsabacc.game;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.graphics.Insets;
 import android.os.Build;
 import android.view.View;
@@ -65,5 +68,39 @@ public final class PlatformBridge {
 
 	public static int[] windowInsets() {
 		return cachedInsets;
+	}
+
+	public static void setClipboard(final Activity activity, final String text) {
+		activity.runOnUiThread(new Runnable() {
+			@Override
+			public void run() {
+				ClipboardManager manager = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+				if (manager != null) {
+					manager.setPrimaryClip(ClipData.newPlainText("Kessel Sabacc", text));
+				}
+			}
+		});
+	}
+
+	public static void moveTaskToBack(final Activity activity) {
+		activity.runOnUiThread(new Runnable() {
+			@Override
+			public void run() {
+				activity.moveTaskToBack(true);
+			}
+		});
+	}
+
+	public static String getClipboard(Activity activity) {
+		ClipboardManager manager = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+		if (manager == null || !manager.hasPrimaryClip()) {
+			return null;
+		}
+		ClipData clip = manager.getPrimaryClip();
+		if (clip == null || clip.getItemCount() == 0) {
+			return null;
+		}
+		CharSequence text = clip.getItemAt(0).coerceToText(activity);
+		return text == null ? null : text.toString();
 	}
 }
