@@ -44,6 +44,8 @@ const REVEAL_FLIP_SECONDS: f32 = 0.45;
 const DIE_POP_SECONDS: f32 = 0.2;
 const BANNER_FADE_SECONDS: f32 = 0.18;
 const BANNER_BASE_Y: f32 = 236.0;
+const PORTRAIT_HUD_HEIGHT_TOUCH: f32 = 42.0;
+const PORTRAIT_HUD_HEIGHT_DESKTOP: f32 = 34.0;
 const PILE_FAMILIES: [Family; 4] = [Family::Sand, Family::Sand, Family::Blood, Family::Blood];
 const PILE_KINDS: [PileKind; 4] = [PileKind::Discard, PileKind::Draw, PileKind::Draw, PileKind::Discard];
 const HAND_CARD_BASE_SIZE: [f32; 2] = [112.0, 156.0];
@@ -782,54 +784,27 @@ impl TableScreen {
 				token_slots[index] = TokenSlot::Hidden;
 			}
 			if layout.portrait {
-				texts.push(SceneText::new(
-					layout.map([slot.center[0], slot.center[1] + 21.0]),
-					format!("Chips {}  Pot {}", player.chips, player.hand_pot),
-					layout.font(9.5),
-					CREAM,
-					Align2::CENTER_CENTER,
-				));
-				let radius = layout.sc(10.5);
-				let badge_font = layout.font(7.2).max(6.0);
-				for (index, token_slot) in token_slots.iter().enumerate() {
-					if matches!(token_slot, TokenSlot::Empty) {
-						continue;
-					}
-					let center = (
-						layout.map([
-							slot.center[0] + (index as f32 - 1.0) * 26.0,
-							slot.center[1] + 37.0,
-						])
-					);
-					match token_slot {
-						TokenSlot::Empty => {}
-						TokenSlot::Hidden => {
-							draw_token_back(shapes, texts, layout, center, radius);
-						}
-						TokenSlot::Active(token) => {
-							draw_token_badge(
-								shapes,
-								texts,
-								center,
-								radius,
-								*token,
-								1.0,
-								badge_font,
-							);
-						}
-						TokenSlot::Used(token) => {
-							draw_token_badge_dimmed(
-								shapes,
-								texts,
-								center,
-								radius,
-								*token,
-								1.0,
-								badge_font,
-							);
-						}
-					}
-				}
+				draw_compact_chip_tiles(
+					shapes,
+					texts,
+					layout,
+					[slot.center[0], slot.center[1] + 14.0],
+					[48.0, 28.0],
+					5.0,
+					player.chips,
+					player.hand_pot,
+					8.5,
+				);
+				draw_compact_token_row(
+					shapes,
+					texts,
+					layout,
+					[slot.center[0], slot.center[1] + 46.0],
+					token_slots,
+					26.0,
+					10.5,
+					7.2,
+				);
 			} else {
 				draw_chip_column(shapes, texts, layout, metrics, player.chips, player.hand_pot);
 				draw_token_column(shapes, texts, layout, metrics, token_slots);
@@ -972,6 +947,7 @@ impl TableScreen {
 			let count_color = CREAM.mix(GOLD, legal);
 			let shadow_alpha = (1.0 - legal).clamp(0.0, 1.0);
 			let pile = view.piles.family(family);
+			let incoming_flight = pile_accepting_flight(&self.card_flights, pile_source(index));
 			match kind {
 				PileKind::Draw => {
 					if pile.draw_count > 0 {
@@ -1018,7 +994,9 @@ impl TableScreen {
 					));
 				}
 				PileKind::Discard => {
-					if let Some(top) = pile.discard_top {
+					if incoming_flight {
+						// The discarded card is still flying here; show it only in flight.
+					} else if let Some(top) = pile.discard_top {
 						if shadow_alpha > 0.001 {
 							let geometry = card_geometry(size);
 							push_card_silhouette(
@@ -1051,9 +1029,10 @@ impl TableScreen {
 						base_center[0],
 						base_center[1] + base_size[1] * 0.5 + layout.sc(15.0),
 					], names[index], pile_name_font, TEXT_DIM, Align2::CENTER_CENTER));
+					let shown_count = pile.discard_count.saturating_sub(u16::from(incoming_flight));
 					texts.push(SceneText::new(
 						[base_center[0], base_center[1] + base_size[1] * 0.5 + layout.sc(29.0)],
-						format!("{} card(s)", pile.discard_count),
+						format!("{} card(s)", shown_count),
 						pile_count_font,
 						count_color,
 						Align2::CENTER_CENTER,
@@ -1239,6 +1218,71 @@ impl TableScreen {
 			));
 		}
 
+		if layout.portrait {
+			let my_seat = usize::from(view.you);
+			let me = &view.players[my_seat];
+			let mut my_token_slots = [TokenSlot::Empty; 3];
+			let mut slot_index = 0usize;
+			for token in &view.your_tokens {
+				if slot_index < 3 {
+					my_token_slots[slot_index] = TokenSlot::Active(*token);
+					slot_index += 1;
+				}
+			}
+			for token in &me.played_tokens {
+				if slot_index < 3 {
+					my_token_slots[slot_index] = TokenSlot::Used(*token);
+					slot_index += 1;
+				}
+			}
+			draw_compact_chip_tiles(
+				shapes,
+				texts,
+				layout,
+				layout.own_chips_center,
+				[52.0, 30.0],
+				8.0,
+				me.chips,
+				me.hand_pot,
+				9.0,
+			);
+			draw_compact_token_row(
+				shapes,
+				texts,
+				layout,
+				layout.own_tokens_center,
+				my_token_slots,
+				27.0,
+				11.5,
+				7.4,
+			);
+			let mut tags: Vec<&str> = Vec::new();
+			if me.in_stand {
+				tags.push("STAND");
+			}
+			if view.effects.immune.get(my_seat).copied().unwrap_or(false) {
+				tags.push("IMMUNE");
+			}
+			if view.effects.embargoed.get(my_seat).copied().unwrap_or(false) {
+				tags.push("EMBARGOED");
+			}
+			if view.turn_free_draw {
+				tags.push("FREE DRAW");
+			}
+			let (label, color) = if tags.is_empty() {
+				("You".to_string(), CREAM)
+			} else {
+				(tags.join(" - "), GOLD)
+			};
+			texts.push(SceneText::new(
+				layout.map([227.0, layout.own_chips_center[1]]),
+				label,
+				layout.font(9.5),
+				color,
+				Align2::CENTER_CENTER,
+			));
+		}
+
 		// Dice displayed over the centre during dice choices.
 		let dice_panel = if layout.portrait { [132.0, 78.0] } else { [170.0, 104.0] };
 		let die_base = if layout.portrait { 44.0 } else { 58.0 };
@@ -1323,9 +1367,6 @@ impl TableScreen {
 			);
 		}
 		for flight in &self.chip_flights {
-			if layout.portrait && flight.seat == view.you {
-				continue;
-			}
 			draw_chip_flight(shapes, layout, now, flight);
 		}
 		if let Some(fx) = &self.token_fx {
@@ -2025,7 +2066,6 @@ impl TableScreen {
 			&& !view.turn_token_played
 			&& view.legal.iter().any(|action| matches!(action, Action::PlayToken { .. }))
 		);
-		let me = &view.players[usize::from(view.you)];
 		let insets = layout.viewport.insets;
 		let [offset_x, _] = layout.viewport.content_center_offset();
 		let width = (layout.viewport.content_size()[0] - 20.0).max(200.0);
@@ -2038,36 +2078,12 @@ impl TableScreen {
 		. anchor(Align2::CENTER_BOTTOM, [offset_x, -8.0 - insets.bottom])
 		. show(ctx, |ui| {
 			ui.set_width(width);
-			ui.horizontal_wrapped(|ui| {
-				ui.label(RichText::new("You").size(small).strong().color(c32(GOLD)));
-				ui.label(
-					RichText::new(format!("Chips {}  Pot {}", me.chips, me.hand_pot))
-					. size(small)
-					. color(c32(CREAM)),
-				);
-				ui.label(
-					RichText::new(format!("Tokens {}", view.your_tokens.len()))
-					. size(small)
-					. color(c32(CREAM)),
-				);
-				let my_seat = usize::from(view.you);
-				let mut tags: Vec<&str> = Vec::new();
-				if me.in_stand {
-					tags.push("STAND");
-				}
-				if view.effects.immune.get(my_seat).copied().unwrap_or(false) {
-					tags.push("IMMUNE");
-				}
-				if view.effects.embargoed.get(my_seat).copied().unwrap_or(false) {
-					tags.push("EMBARGOED");
-				}
-				if view.turn_free_draw {
-					tags.push("FREE DRAW");
-				}
-				if !tags.is_empty() {
-					ui.label(RichText::new(tags.join(" - ")).size(small).strong().color(c32(GOLD)));
-				}
-			});
+			let hud_height = if layout.touch {
+				PORTRAIT_HUD_HEIGHT_TOUCH
+			} else {
+				PORTRAIT_HUD_HEIGHT_DESKTOP
+			};
+			ui.add_space(hud_height);
 			let hint = if !connected {
 				"Wait for the connection or leave the table.".to_string()
 			} else if view.phase == ViewPhase::Turn && view.active == Some(view.you) {
@@ -2890,6 +2906,8 @@ struct Layout {
 	piles: [PileSlot; 4],
 	my_panel_center: [f32; 2],
 	my_panel_half: [f32; 2],
+	own_chips_center: [f32; 2],
+	own_tokens_center: [f32; 2],
 	my_hand_centers: [[f32; 2]; 2],
 	hand_card_size_base: [f32; 2],
 	hand_outside_offset: f32,
@@ -2952,6 +2970,8 @@ impl Layout {
 			piles,
 			my_panel_center: MY_PANEL_CENTER,
 			my_panel_half: MY_PANEL_HALF,
+			own_chips_center: [0.0, 0.0],
+			own_tokens_center: [0.0, 0.0],
 			my_hand_centers: [[436.0, 520.0], [564.0, 520.0]],
 			hand_card_size_base: HAND_CARD_BASE_SIZE,
 			hand_outside_offset: HAND_OUTSIDE_OFFSET,
@@ -2969,7 +2989,13 @@ impl Layout {
 		let base_h = content[1] / s;
 		let touch = viewport.touch;
 		let top_reserved = if touch { 108.0 } else { 80.0 } / s;
-		let bottom_reserved = if touch { 124.0 } else { 92.0 } / s;
+		let bottom_reserved = if touch { 124.0 } else { 112.0 } / s;
+		let button_height = if touch { 48.0 } else { 36.0 };
+		let hint_height = if touch { 17.0 } else { 15.0 };
+		let hud_height = if touch { PORTRAIT_HUD_HEIGHT_TOUCH } else { PORTRAIT_HUD_HEIGHT_DESKTOP };
+		let action_row_top = 8.0 + button_height + 4.0 + hint_height + 4.0 + hud_height;
+		let hud_tile_offset = if touch { 24.0 } else { 20.0 };
+		let hud_y = base_h - (action_row_top - hud_tile_offset) / s;
 		let center_x = base_w * 0.5;
 		let hand_size = [96.0, 140.0];
 		let hand_y = base_h - bottom_reserved - hand_size[1] * 0.5 - 4.0;
@@ -2996,7 +3022,7 @@ impl Layout {
 			2 => 190.0,
 			_ => 128.0,
 		};
-		let panel_half = [panel_width * 0.5, 66.0];
+		let panel_half = [panel_width * 0.5, 78.0];
 		let panel_gap = 8.0;
 		let total = count as f32 * panel_width + (count as f32 - 1.0) * panel_gap;
 		let start = (base_w - total) * 0.5;
@@ -3036,13 +3062,15 @@ impl Layout {
 			piles,
 			my_panel_center: [center_x, hand_y],
 			my_panel_half: [70.0, 45.0],
+			own_chips_center: [66.0, hud_y],
+			own_tokens_center: [371.0, hud_y],
 			my_hand_centers: hand_centers,
 			hand_card_size_base: hand_size,
 			hand_outside_offset: 104.0,
 			opponent_card_size_base: [28.0, 40.0],
 			opponent_inside_offset: 16.0,
 			opponent_outside_offset: 42.0,
-			opponent_card_y_offset: 14.0,
+			opponent_card_y_offset: 32.0,
 		}
 	}
 
@@ -3077,6 +3105,16 @@ impl Layout {
 	}
 
 	fn chip_tile_center(&self, seat: PlayerId, tile: ChipTile) -> Option<[f32; 2]> {
+		if self.portrait && seat == self.you {
+			let offset = match tile {
+				ChipTile::Hand => -30.0,
+				ChipTile::Pot => 30.0,
+			};
+			return Some(self.map([
+				self.own_chips_center[0] + offset,
+				self.own_chips_center[1],
+			]));
+		}
 		let metrics = PanelMetrics::from_seat(self, seat)?;
 		Some(self.map(metrics.chip_tile_center(tile)))
 	}
@@ -3235,6 +3273,78 @@ fn draw_chip_column(
 		let radius = layout.sc(tile_size_base[1] * 0.19);
 		let stack_center = [center[0], center[1] + radius * 1.5];
 		draw_chip_stack(shapes, stack_center, count, radius, 1.0, color);
+	}
+}
+
+fn draw_compact_chip_tiles(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	center: [f32; 2],
+	tile_size: [f32; 2],
+	gap: f32,
+	chips: u8,
+	hand_pot: u8,
+	label_font_base: f32,
+) {
+	let step = tile_size[0] + gap;
+	let entries = [
+		(format!("Hand {chips}"), chips),
+		(format!("Pot {hand_pot}"), hand_pot),
+	];
+	for (index, (label, count)) in entries.into_iter().enumerate() {
+		let offset = if index == 0 { -0.5 } else { 0.5 };
+		let base_center = [center[0] + offset * step, center[1]];
+		let label_pos = layout.map([
+			base_center[0],
+			base_center[1] - tile_size[1] * 0.5 - 7.0,
+		]);
+		texts.push(SceneText::new(
+			label_pos,
+			label,
+			layout.font(label_font_base),
+			CREAM,
+			Align2::CENTER_CENTER,
+		));
+		let screen_center = layout.map(base_center);
+		let size = [layout.sc(tile_size[0]), layout.sc(tile_size[1])];
+		draw_panel_tile(shapes, screen_center, size, layout.sc(6.0));
+		let radius = layout.sc(tile_size[1] * 0.19);
+		let stack_center = [screen_center[0], screen_center[1] + radius * 1.5];
+		draw_chip_stack(shapes, stack_center, count, radius, 1.0, GOLD);
+	}
+}
+
+fn draw_compact_token_row(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	center: [f32; 2],
+	slots: [TokenSlot; 3],
+	spacing: f32,
+	radius_base: f32,
+	font_base: f32,
+) {
+	let radius = layout.sc(radius_base);
+	let font = layout.font(font_base).max(6.0);
+	for (index, slot) in slots.iter().enumerate() {
+		if matches!(slot, TokenSlot::Empty) {
+			continue;
+		}
+		let pos = layout.map([
+			center[0] + (index as f32 - 1.0) * spacing,
+			center[1],
+		]);
+		match slot {
+			TokenSlot::Empty => {}
+			TokenSlot::Hidden => draw_token_back(shapes, texts, layout, pos, radius),
+			TokenSlot::Active(token) => {
+				draw_token_badge(shapes, texts, pos, radius, *token, 1.0, font);
+			}
+			TokenSlot::Used(token) => {
+				draw_token_badge_dimmed(shapes, texts, pos, radius, *token, 1.0, font);
+			}
+		}
 	}
 }
 
@@ -3657,6 +3767,12 @@ fn hovered_pile(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> Option
 		}
 	}
 	None
+}
+
+fn pile_accepting_flight(flights: &[CardFlight], source: PileSource) -> bool {
+	flights
+	. iter()
+	. any(|flight| flight.to == CardSlot::Pile(source))
 }
 
 fn pile_index_for(source: PileSource) -> usize {
@@ -4170,5 +4286,37 @@ mod tests {
 		screen.handle_back();
 		assert!(!screen.leave_confirm);
 		assert!(!screen.leave_requested);
+	}
+	#[test]
+	fn incoming_flight_targets_only_its_pile() {
+		let discard = PileSource { family: Family::Sand, kind: PileKind::Discard };
+		let draw = PileSource { family: Family::Blood, kind: PileKind::Draw };
+		let flight = CardFlight {
+			card: Card::number(Family::Sand, 1),
+			from: CardSlot::HandInside(Family::Sand),
+			to: CardSlot::Pile(discard),
+			from_face_up: true,
+			to_face_up: true,
+			fade_out: true,
+			arc: 18.0,
+			delay: 0.0,
+			outline: FlightOutline::None,
+			started: Instant::now(),
+		};
+		assert!(pile_accepting_flight(&[flight], discard));
+		assert!(!pile_accepting_flight(&[], discard));
+		let other = CardFlight {
+			card: Card::number(Family::Blood, 2),
+			from: CardSlot::Pile(draw),
+			to: CardSlot::HandInside(Family::Blood),
+			from_face_up: false,
+			to_face_up: true,
+			fade_out: false,
+			arc: 4.0,
+			delay: 0.0,
+			outline: FlightOutline::None,
+			started: Instant::now(),
+		};
+		assert!(!pile_accepting_flight(&[other], discard));
 	}
 }
