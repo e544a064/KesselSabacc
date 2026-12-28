@@ -138,6 +138,12 @@ struct PendingDiscard {
 	sent: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct HeldDiscard {
+	top: Option<Card>,
+	count: u16,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardSlot {
 	Pile(PileSource),
@@ -348,6 +354,8 @@ pub struct TableScreen {
 	card_flights: Vec<CardFlight>,
 	chip_flights: Vec<ChipFlight>,
 	last_chip_state: Option<[(u8, u8); 4]>,
+	last_seen_piles: [HeldDiscard; 2],
+	discard_hold: [Option<HeldDiscard>; 2],
 	opponent_discard_watch: Option<OpponentDiscardWatch>,
 	seen_token_seq: u32,
 	token_fx: Option<TokenFx>,
@@ -359,6 +367,7 @@ pub struct TableScreen {
 
 impl TableScreen {
 	pub fn new(session: TableSession) -> TableScreen {
+		let last_seen_piles = snapshot_discards(&session.view);
 		TableScreen {
 			session,
 			leave_requested: false,
@@ -377,6 +386,8 @@ impl TableScreen {
 			card_flights: Vec::new(),
 			chip_flights: Vec::new(),
 			last_chip_state: None,
+			last_seen_piles,
+			discard_hold: [None, None],
 			opponent_discard_watch: None,
 			seen_token_seq: 0,
 			token_fx: None,
@@ -396,6 +407,23 @@ impl TableScreen {
 			TableKind::Solo => {}
 			TableKind::Host(handle) => handle.shutdown(),
 			TableKind::Client(handle) => handle.shutdown(),
+		}
+	}
+
+	fn update_discard_holds(&mut self) {
+		for family in [Family::Sand, Family::Blood] {
+			let index = family.index();
+			let incoming = pile_accepting_flight(
+				&self.card_flights,
+				PileSource { family, kind: PileKind::Discard },
+			);
+			if incoming {
+				if self.discard_hold[index].is_none() {
+					self.discard_hold[index] = Some(self.last_seen_piles[index]);
+				}
+			} else {
+				self.discard_hold[index] = None;
+			}
 		}
 	}
 
@@ -584,7 +612,9 @@ impl TableScreen {
 		}
 
 		// 2. Scene shapes and the text that floats above them.
+		self.update_discard_holds();
 		self.build_scene(out, &layout, &view, &seats, now, style);
+		self.last_seen_piles = snapshot_discards(&view);
 		let painter = ctx.layer_painter(egui::LayerId::new(
 			egui::Order::Background,
 			egui::Id::unique("table_scene_texts"),
@@ -959,7 +989,10 @@ impl TableScreen {
 			let count_color = CREAM.mix(GOLD, legal);
 			let shadow_alpha = (1.0 - legal).clamp(0.0, 1.0);
 			let pile = view.piles.family(family);
-			let incoming_flight = pile_accepting_flight(&self.card_flights, pile_source(index));
+			let (display_top, display_count) = match self.discard_hold[family.index()] {
+				Some(held) => (held.top, held.count),
+				None => (pile.discard_top, pile.discard_count),
+			};
 			match kind {
 				PileKind::Draw => {
 					if pile.draw_count > 0 {
@@ -1006,9 +1039,7 @@ impl TableScreen {
 					));
 				}
 				PileKind::Discard => {
-					if incoming_flight {
-						// The discarded card is still flying here; show it only in flight.
-					} else if let Some(top) = pile.discard_top {
+					if let Some(top) = display_top {
 						if shadow_alpha > 0.001 {
 							let geometry = card_geometry(size);
 							push_card_silhouette(
@@ -1041,10 +1072,9 @@ impl TableScreen {
 						base_center[0],
 						base_center[1] + base_size[1] * 0.5 + layout.sc(15.0),
 					], names[index], pile_name_font, TEXT_DIM, Align2::CENTER_CENTER));
-					let shown_count = pile.discard_count.saturating_sub(u16::from(incoming_flight));
 					texts.push(SceneText::new(
 						[base_center[0], base_center[1] + base_size[1] * 0.5 + layout.sc(29.0)],
-						format!("{} card(s)", shown_count),
+						format!("{} card(s)", display_count),
 						pile_count_font,
 						count_color,
 						Align2::CENTER_CENTER,
@@ -3821,6 +3851,14 @@ fn hovered_pile(layout: &Layout, view: &PlayerView, pointer: [f32; 2]) -> Option
 	None
 }
 
+fn snapshot_discards(view: &PlayerView) -> [HeldDiscard; 2] {
+	let snapshot = |family: Family| {
+		let pile = view.piles.family(family);
+		HeldDiscard { top: pile.discard_top, count: pile.discard_count }
+	};
+	[snapshot(Family::Sand), snapshot(Family::Blood)]
+}
+
 fn pile_accepting_flight(flights: &[CardFlight], source: PileSource) -> bool {
 	flights
 	. iter()
@@ -4398,5 +4436,55 @@ mod tests {
 		assert_eq!(animated_chip_counts(6, 0, true), (7, 0));
 		assert_eq!(animated_chip_counts(5, 1, true), (6, 0));
 		assert_eq!(animated_chip_counts(5, 1, false), (5, 1));
+	}
+	#[test]
+	fn discard_hold_keeps_previous_card_or_empty_pile_during_flight() {
+		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
+		let mut screen = TableScreen::new(session);
+		let old_card = Card::number(Family::Sand, 4);
+		screen.last_seen_piles[Family::Sand.index()] = HeldDiscard {
+			top: Some(old_card),
+			count: 3,
+		};
+		screen.last_seen_piles[Family::Blood.index()] = HeldDiscard { top: None, count: 0 };
+		let discard = |family: Family| PileSource { family, kind: PileKind::Discard };
+		screen.card_flights.push(CardFlight {
+			card: old_card,
+			from: CardSlot::HandInside(Family::Sand),
+			to: CardSlot::Pile(discard(Family::Sand)),
+			from_face_up: true,
+			to_face_up: true,
+			fade_out: true,
+			arc: 18.0,
+			delay: 0.0,
+			outline: FlightOutline::None,
+			started: Instant::now(),
+		});
+		screen.update_discard_holds();
+		let held = screen.discard_hold[Family::Sand.index()].expect("sand held");
+		assert_eq!(held.top, Some(old_card));
+		assert_eq!(held.count, 3);
+		assert!(screen.discard_hold[Family::Blood.index()].is_none());
+		screen.card_flights.clear();
+		screen.update_discard_holds();
+		assert!(screen.discard_hold[Family::Sand.index()].is_none());
+		// An empty previous pile still holds an empty snapshot while its card arrives.
+		screen.last_seen_piles[Family::Blood.index()] = HeldDiscard { top: None, count: 0 };
+		screen.card_flights.push(CardFlight {
+			card: Card::number(Family::Blood, 2),
+			from: CardSlot::HandInside(Family::Blood),
+			to: CardSlot::Pile(discard(Family::Blood)),
+			from_face_up: true,
+			to_face_up: true,
+			fade_out: true,
+			arc: 18.0,
+			delay: 0.0,
+			outline: FlightOutline::None,
+			started: Instant::now(),
+		});
+		screen.update_discard_holds();
+		let held = screen.discard_hold[Family::Blood.index()].expect("blood held");
+		assert_eq!(held.top, None);
+		assert_eq!(held.count, 0);
 	}
 }

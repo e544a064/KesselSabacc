@@ -165,11 +165,11 @@ Covered automatically:
   draft, a client drop and reconnect to the same seat, round summaries reaching the client;
   lobby approval/decline; table-full and late-join rejection; the ignored tests exercise
   the public n0 relay + invite `kessel2:` path end to end.
-- **kessel-app (16 tests):** data-directory precedence and portable mode, prefs
+- **kessel-app (17 tests):** data-directory precedence and portable mode, prefs
   parsing/backward compatibility, action banner wording, animation deadlines, presentation
   pacing, safe-area/modal fitting math, landscape and portrait layout invariants,
-  back-button overlay/leave-confirm ordering, discard-flight target suppression, and
-  portrait chip-flight tile-centre geometry.
+  back-button overlay/leave-confirm ordering, discard-flight previous-top/empty-pile
+  holding, and portrait chip-flight tile-centre geometry.
 - **xtask (11 tests):** style-gate fixture coverage.
 
 Manual/visual checks performed:
