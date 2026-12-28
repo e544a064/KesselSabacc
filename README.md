@@ -2,6 +2,8 @@
 
 A pure-Rust board/card game of Kessel Sabacc for 2-4 players: solo against bots or
 online peer-to-peer over [iroh](https://iroh.computer), rendered with wgpu and egui.
+Runs on desktop (Windows verified locally) and Android (portrait phones/tablets, tested
+on an API 35 x86_64 emulator).
 
 - **Rules:** all 16 shift tokens from the v4 rules, with the v3 Markdown reading. The full
   implemented ruleset and precedence tables are in [RULES.md](RULES.md).
@@ -12,11 +14,20 @@ online peer-to-peer over [iroh](https://iroh.computer), rendered with wgpu and e
   direct addresses so joining works without waiting for DNS discovery.
 - **Identity:** each install has a persistent Ed25519 key (its iroh node id). Reconnecting
   with the same install returns to the same seat while the host keeps the table open.
-- **Visuals:** custom wgpu 2D vector renderer (signed-distance rounded rects, ellipses and
-  capsule strokes) for the table, cards, chips, dice and token badges; egui for menus,
-  HUD, dialogs and text. Everything is drawn in code; no external art assets.
+- **Visuals:** custom wgpu 2D vector renderer (signed-distance rounded rects, ellipses,
+  capsules and polygons) for the table, cards, chips, dice and token badges; egui for
+  menus, HUD, dialogs and text. Everything is drawn in code; no external art assets.
+- **Card styles:** the reference card design is the default; a local-only **More legible**
+  option enlarges the rank numeral into the left two thirds of each number card and keeps
+  the suit symbol in the right third. Toggle it in the main menu or the table top bar; the
+  choice persists in `prefs.txt` as `cards=reference` or `cards=legible`. Imposter and
+  Sylop cards stay centred. Other players never see your card-style preference.
+- **Portrait Android UI:** opponent seats at the top, action banner and four piles in the
+  middle, your hand and discard choices near the bottom, and Shift Tokens / Stand plus the
+  status hint in a thumb-reachable bottom bar. Dialogs are scrollable, constrained to the
+  safe area, and keep their footer buttons visible.
 
-## Run
+## Run on desktop
 
 Requires a Rust toolchain with edition 2024 support (developed on 1.101 nightly, x86_64
 Windows). The first build downloads and compiles iroh, wgpu, egui and winit.
@@ -31,10 +42,53 @@ Environment variables:
 
 | Variable | Effect |
 | --- | --- |
-| `KESSEL_DATA_DIR` | Override the data directory (identity key + saved display name). Handy for running two instances on one PC during testing. |
+| `KESSEL_DATA_DIR` | Override the data directory (identity key + saved display name and card style). Handy for running two instances on one PC during testing. |
 | `KESSEL_FPS_LOG` | When set, prints average FPS and frame time to stderr every 120 frames. |
+| `KESSEL_TOUCH_UI` | Desktop testing switch: forces the touch/portrait UI rules (44 dp targets, tap wording, touch key hint minimums). |
 
-### Data directory and portable mode
+## Build and run on Android
+
+Prerequisites:
+
+- Rust Android targets: `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`
+- [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk) 4.x on `PATH`
+- JDK 17
+- Android SDK with platform 35 and build-tools 35.0.0, plus NDK r27 (`27.0.12077973`)
+- `ANDROID_HOME` (and optionally `ANDROID_NDK_HOME`) pointing at the SDK/NDK
+
+Build the debug APK:
+
+```powershell
+cd android
+./gradlew assembleDebug
+# Faster emulator-only build:
+./gradlew assembleDebug -PrustTargets=x86_64
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n com.kesselsabacc.game/android.app.NativeActivity
+```
+
+`assembleDebug` runs `cargo ndk` for `arm64-v8a`, `armeabi-v7a` and `x86_64` by default
+and copies `libkessel_sabacc_android.so` into `app/src/main/jniLibs`. Pass `-PrustTargets=...` to
+build a subset. The debug APK is signed with the debug key; configure a release signing
+config before distributing a release build.
+
+On Android:
+
+- The activity is locked to `sensorPortrait` and uses `android.app.NativeActivity` with a
+  small `PlatformBridge` Java helper for window insets, clipboard access, moving the task
+  to the back, and fatal-error dialogs.
+- `identity.key` and `prefs.txt` live in the app's internal files directory
+  (`AndroidApp::internal_data_path()`), not in shared storage.
+- Safe-area insets from status/navigation bars, display cutouts and the soft keyboard are
+  applied to menus, table controls and every modal.
+- Pause/resume drops and recreates the wgpu surface while keeping the match in memory.
+- The Android back button closes the token sheet or rules first; on the table it opens a
+  Leave table? confirmation; from setup/join/lobby screens it returns to the main menu;
+  on the main menu it moves the task to the background so relaunching is instant.
+- The join screen has a **Paste invite from clipboard** button, and the host lobby copies
+  invites to the Android system clipboard.
+
+### Data directory and portable mode (desktop)
 
 `identity.key` and `prefs.txt` live in one data folder, resolved in this order:
 
@@ -60,22 +114,25 @@ A missing or empty `--data-dir` value prints usage and exits with code 2.
 1. Host: **Host Online Game**, choose players / chips / variant, **Create Table**.
 2. In the lobby, switch seats to **Open seat** for friends (keep others as bots), then
    **Copy invite** and send the code to your friend.
-3. Friend: **Join Game**, paste the invite, **Join**. The host sees a join request and
-   clicks **Admit to seat N** (or **Decline**).
+3. Friend: **Join Game**, paste the invite (or tap **Paste invite from clipboard** on
+   Android), **Join**. The host sees a join request and clicks **Admit to seat N** (or
+   **Decline**).
 4. Host clicks **Start Game**. Everyone drafts 3 shift tokens in secret, then play begins.
 5. If a guest's connection drops, the app reconnects to the same seat automatically. The
    host can also click **Let a bot play for them** on an offline guest.
 
 ## Project layout
 
-| Crate | Purpose |
+| Path | Purpose |
 | --- | --- |
 | `crates/kessel-core` | Pure rules engine: cards, RNG, hand ranking, tokens, rounds, payouts, redacted `PlayerView`. No I/O or async. |
 | `crates/kessel-bot` | Heuristic bot that only ever sees a `PlayerView` (the same information a human gets). |
 | `crates/kessel-proto` | Wire messages (postcard/serde): hello, lobby, seat updates, redacted views, actions. |
 | `crates/kessel-net` | iroh host/client tasks, invite encoding, lobby approval, reconnect, per-seat views. |
 | `crates/kessel-render` | wgpu 2D instanced vector shape renderer. |
-| `crates/kessel-app` | winit 0.30 + egui 0.38 app: screens, table UI, art, session glue, solo bot driver. |
+| `crates/kessel-app` | winit 0.30 + egui 0.38 app: desktop binary, Android `cdylib` entry, screens, portrait/landscape table layouts, art, session glue, solo bot driver. |
+| `android/` | Gradle project, manifest, launcher icon, Java `PlatformBridge`, and `cargo-ndk` build task. |
+| `tools/xtask` | Read-only style checker implementing `rust-style-differences.md`. |
 | `RULES.md` | The implemented rules, including all interpretation choices. |
 
 ## Tests and checks
@@ -84,15 +141,18 @@ A missing or empty `--data-dir` value prints usage and exits with code 2.
 cargo test --workspace
 # Read-only style gate implementing rust-style-differences.md:
 cargo run -p xtask -- style-check
-# The gate's own fixture tests:
-cargo test -p xtask
+# Build the Android debug APK (requires the Android prerequisites above):
+cd android && ./gradlew assembleDebug -PrustTargets=x86_64 --no-daemon
 # Real-network checks (need internet access to the public n0 relays):
 cargo test -p kessel-net online_invite_join_works_over_n0_discovery -- --ignored --nocapture
 ```
 
+GitHub Actions (`.github/workflows/ci.yml`) runs `style-check`, `cargo test --workspace`
+and a release build on Windows, Linux and macOS, plus an Android debug compile job.
+
 Covered automatically:
 
-- **kessel-core (46 tests):** 44-card deck composition, deterministic shuffle, hand ranking
+- **kessel-core (50 tests):** 44-card deck composition, deterministic shuffle, hand ranking
   (pairs, Pure, Sylop, Markdown, Cook the Books, Prime Sabacc and combinations), Imposter
   and Major Fraud, all 16 tokens including Immunity / Embargo / refund edge cases, chip
   floors, ties, eliminations, rotation, the early-reveal variant, game-over rules, and
@@ -105,13 +165,28 @@ Covered automatically:
   draft, a client drop and reconnect to the same seat, round summaries reaching the client;
   lobby approval/decline; table-full and late-join rejection; the ignored tests exercise
   the public n0 relay + invite `kessel2:` path end to end.
+- **kessel-app (14 tests):** data-directory precedence and portable mode, prefs
+  parsing/backward compatibility, action banner wording, animation deadlines, presentation
+  pacing, safe-area/modal fitting math, landscape and portrait layout invariants, and
+  back-button overlay/leave-confirm ordering.
+- **xtask (11 tests):** style-gate fixture coverage.
 
-Manual/visual checks performed on Windows (screenshots taken against the real window):
-menu, solo setup, token draft modal, table with 2 and 3 seats, pile click → discard
-dialog, playing a shift token, Stand, bot turns, reveal, round summary, Next round, the
-Imposter dice dialog, game over → back to the main menu; plus an online table across two
-processes (host lobby invite copy, guest join by pasted invite, host approval, client
-lobby, start, simultaneous token draft, Stands and bot actions staying in sync).
+Manual/visual checks performed:
+
+- **Windows desktop:** menu, solo setup, token draft modal, table with 2 and 3 seats, pile
+  click -> discard dialog, playing a shift token, Stand, bot turns, reveal, round summary,
+  Next round, the Imposter dice dialog, game over -> back to the main menu; plus an online
+  table across two processes (host lobby invite copy, guest join by pasted invite, host
+  approval, client lobby, start, simultaneous token draft, Stands and bot actions staying
+  in sync). Legible card mode checked in a live solo game.
+- **Phone-sized desktop windows:** `640x360`, `800x360` landscape and `400x800` portrait
+  for menus, token draft, rules, token sheet, table, discard selection and leave modal.
+- **Android emulator (`Pixel_3a_API_35`, 960x2220, API 35, x86_64, SwiftShader GLES):**
+  APK install/launch, portrait menu and setup, token draft single-column modal, portrait
+  table, Shift Tokens bottom sheet, round summary modal, leave-table confirmation, hardware
+  Back button behaviour at menu/setup/table, soft keyboard showing/resizing the layout,
+  system clipboard copy/paste invite, Home/resume preserving the match, and safe-area
+  insets around status and gesture bars.
 
 ## Performance (measured on the Windows dev machine)
 
@@ -121,25 +196,25 @@ lobby, start, simultaneous token draft, Stands and bot actions staying in sync).
   (about 2200 fps), so the game is far below the frame budget at 1080p.
 - Debug build, 1000x640 window, solo game: interactions are responsive; bot turns pause
   ~0.6 s by design so their moves can be followed.
+- The Android emulator uses software graphics (`swiftshader_indirect`), so its frame rate
+  is not representative of real phones.
 
-## Android readiness
+## Android status and limitations
 
-Android is not built in this preview, but the design keeps it in mind:
-
-- Input is tap/click driven only; there are no hover-only actions, and scene hit areas are
-  logical-point rectangles independent of DPI. egui handles touch as pointer input.
-- The table and all menus lay out from the logical viewport size; a portrait/narrow window
-  shows a "rotate your device" prompt instead of squeezing the table.
-- No external asset files: cards, chips, dice and token badges are vector shapes; fonts are
-  compiled into egui.
-- Platform-neutral crates: `winit` + `wgpu` + `egui` + `iroh` all support Android. The
-  remaining work is the standard `cargo-mobile2`/`android_main` entry point, lifecycle and
-  safe-area plumbing (`egui::Context::content_rect` is already the layout origin), and
-  packaging. Touch input for scrolling dialogs should be re-verified on a device.
+- Portrait Android is implemented and emulator-tested on API 35 x86_64 (GLES via
+  SwiftShader); the same renderer runs Vulkan-capable devices when available. A physical
+  ARM64 device has not been tested in this workspace.
+- Android backgrounding pauses rendering and can interrupt online play. A hosted table is
+  not a foreground service and may lose clients while backgrounded; the client reconnect
+  window is short (about 11 seconds). There is no saved/resumable match.
+- Only the debug APK is configured out of the box; release signing, Play Store packaging,
+  adaptive/splash icons beyond the vector launcher icon, and real-device performance
+  testing remain release work.
+- Emulator testing covers layout, input, lifecycle, clipboard and safe areas. Wi-Fi/mobile
+  handoff and long online sessions still need physical-device verification.
 
 ## Known limitations (v1)
 
-- Only Windows has been built and run so far.
 - No audio, no saved/resumable matches, no spectator mode, no in-game chat.
 - Online play trusts the host (the host machine runs the engine and deals the cards).
 - Invite codes are long (about 180-260 characters) because they embed relay and LAN

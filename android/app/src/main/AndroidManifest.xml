@@ -25,7 +25,7 @@
 
 			<meta-data
 				android:name="android.app.lib_name"
-				android:value="kessel_sabacc" />
+				android:value="kessel_sabacc_android" />
 
 			<intent-filter>
 				<action android:name="android.intent.action.MAIN" />

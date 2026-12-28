@@ -9,7 +9,7 @@ license.workspace = true
 unused_parens = "allow"
 
 [lib]
-name = "kessel_sabacc"
+name = "kessel_sabacc_android"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
 
