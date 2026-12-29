@@ -1033,7 +1033,7 @@ impl TableScreen {
 						);
 					} else {
 						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
-						empty_pile(shapes, texts, center, size, layout);
+						draw_placeholder_card_back(shapes, center, size, 1.0);
 					}
 					texts.push(SceneText::new([
 						base_center[0],
@@ -1075,7 +1075,7 @@ impl TableScreen {
 						);
 					} else {
 						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
-						empty_pile(shapes, texts, center, size, layout);
+						draw_placeholder_card_back(shapes, center, size, 1.0);
 					}
 					texts.push(SceneText::new([
 						base_center[0],
@@ -3954,18 +3954,6 @@ fn draw_roll_die(
 	draw_die(shapes, center, size, value, 1.0);
 }
 
-fn empty_pile(
-	shapes: &mut Vec<Shape>,
-	texts: &mut Vec<SceneText>,
-	center: [f32; 2],
-	size: [f32; 2],
-	layout: &Layout,
-) {
-	shapes.push(Shape::rect(center, size, size[0] * 0.1, PANEL.with_alpha(0.7)));
-	shapes.push(Shape::rect(center, [size[0] * 0.88, size[1] * 0.90], size[0] * 0.08, FELT.with_alpha(0.45)));
-	texts.push(SceneText::new(center, "EMPTY", layout.font(10.0), TEXT_DIM, Align2::CENTER_CENTER));
-}
-
 fn seat_label(view: &PlayerView, id: PlayerId) -> String {
 	if id == view.you {
 		"You".to_string()
@@ -4495,5 +4483,55 @@ mod tests {
 		let held = screen.discard_hold[Family::Blood.index()].expect("blood held");
 		assert_eq!(held.top, None);
 		assert_eq!(held.count, 0);
+	}
+
+	fn shape_color(shape: &Shape) -> Color {
+		match shape {
+			Shape::RoundRect { color, .. }
+			| Shape::Ellipse { color, .. }
+			| Shape::Segment { color, .. }
+			| Shape::Polygon { color, .. }
+			| Shape::CircleCap { color, .. } => *color,
+		}
+	}
+
+	fn white_shapes(out: &SceneOut) -> usize {
+		out
+		. shapes
+		. iter()
+		. filter(|shape| shape_color(shape) == WHITE)
+		. count()
+	}
+
+	#[test]
+	fn white_card_back_placeholder_only_renders_for_empty_piles() {
+		let (mut view, seats) = banner_fixture();
+		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
+		let screen = TableScreen::new(session);
+		let viewport = Viewport::new([1280.0, 760.0], ui::Insets::default(), false);
+		let now = Instant::now();
+		view.piles.sand.draw_count = 2;
+		view.piles.sand.discard_count = 1;
+		view.piles.sand.discard_top = Some(Card::number(Family::Sand, 4));
+		view.piles.blood.draw_count = 1;
+		view.piles.blood.discard_count = 1;
+		view.piles.blood.discard_top = Some(Card::number(Family::Blood, 2));
+		let layout = Layout::new(&view, viewport);
+		let mut out = SceneOut::default();
+		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
+		assert_eq!(white_shapes(&out), 0);
+		assert!(out.texts.iter().all(|text| text.text != "EMPTY"));
+
+		view.piles.sand.draw_count = 0;
+		view.piles.sand.discard_count = 0;
+		view.piles.sand.discard_top = None;
+		view.piles.blood.draw_count = 0;
+		view.piles.blood.discard_count = 0;
+		view.piles.blood.discard_top = None;
+		let layout = Layout::new(&view, viewport);
+		let mut out = SceneOut::default();
+		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
+		assert_eq!(white_shapes(&out), 4);
+		assert!(out.texts.iter().all(|text| text.text != "EMPTY"));
 	}
 }

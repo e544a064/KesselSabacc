@@ -773,7 +773,42 @@ fn draw_card_back(
 		Some(Family::Blood) => CARD_BACK_BLOOD,
 		_ => CARD_BACK_SAND,
 	};
-	let accent = back.with_alpha(alpha);
+	draw_card_back_with_accent(out, center, w, h, half, radius, top_x, back, alpha);
+}
+
+/// Empty-pile placeholder: the normal card back with a white accent instead of a family color.
+pub fn draw_placeholder_card_back(out: &mut Vec<Shape>, center: [f32; 2], size: [f32; 2], alpha: f32) {
+	if alpha <= 0.01 {
+		return;
+	}
+	let geometry = card_geometry(size);
+	let w = geometry.half[0] * 2.0;
+	let h = geometry.half[1] * 2.0;
+	draw_card_back_with_accent(
+		out,
+		center,
+		w,
+		h,
+		geometry.half,
+		geometry.radius,
+		geometry.top_x,
+		WHITE,
+		alpha,
+	);
+}
+
+fn draw_card_back_with_accent(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	w: f32,
+	h: f32,
+	half: [f32; 2],
+	radius: f32,
+	top_x: f32,
+	accent_base: Color,
+	alpha: f32,
+) {
+	let accent = accent_base.with_alpha(alpha);
 	let ink = CARD_BACK_INK.with_alpha(alpha);
 	push_rounded_hex(out, center, half, radius, top_x, ink);
 	let margin = half[1] * 0.0395;
