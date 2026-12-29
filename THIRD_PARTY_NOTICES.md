@@ -12,11 +12,11 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 
 ## License overview
 
-- **Apache License 2.0** (`Apache-2.0`): 416 license notice(s)
-- **MIT License** (`MIT`): 127 license notice(s)
+- **Apache License 2.0** (`Apache-2.0`): 418 license notice(s)
+- **MIT License** (`MIT`): 129 license notice(s)
 - **ISC License** (`ISC`): 24 license notice(s)
 - **Unicode License v3** (`Unicode-3.0`): 20 license notice(s)
-- **BSD 3-Clause "New" or "Revised" License** (`BSD-3-Clause`): 6 license notice(s)
+- **BSD 3-Clause "New" or "Revised" License** (`BSD-3-Clause`): 8 license notice(s)
 - **The Unlicense** (`Unlicense`): 3 license notice(s)
 - **zlib License** (`Zlib`): 3 license notice(s)
 - **BSD 2-Clause "Simplified" License** (`BSD-2-Clause`): 2 license notice(s)
@@ -203,6 +203,7 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 - `hyper-util 0.1.22` - MIT
 - `iana-time-zone 0.1.65` - MIT OR Apache-2.0
 - `iana-time-zone-haiku 0.1.2` - MIT OR Apache-2.0
+- `ico 0.6.0` - MIT
 - `icu_collections 2.4.0` - Unicode-3.0
 - `icu_locale_core 2.4.0` - Unicode-3.0
 - `icu_normalizer 2.4.0` - Unicode-3.0
@@ -402,6 +403,7 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 - `serde_derive 1.0.230` - MIT OR Apache-2.0
 - `serde_json 1.0.157` - MIT OR Apache-2.0
 - `serde_spanned 0.6.9` - MIT OR Apache-2.0
+- `serde_spanned 1.1.3` - MIT OR Apache-2.0
 - `serdect 0.4.3` - Apache-2.0 OR MIT
 - `sha1_smol 1.0.1` - BSD-3-Clause
 - `sha2 0.11.3` - MIT OR Apache-2.0
@@ -451,7 +453,9 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 - `time 0.3.55` - MIT OR Apache-2.0
 - `time-core 0.1.9` - MIT OR Apache-2.0
 - `tiny-skia 0.11.4` - BSD-3-Clause
+- `tiny-skia 0.12.0` - BSD-3-Clause
 - `tiny-skia-path 0.11.4` - BSD-3-Clause
+- `tiny-skia-path 0.12.0` - BSD-3-Clause
 - `tinystr 0.8.5` - Unicode-3.0
 - `tinyvec 1.13.3` - Zlib OR Apache-2.0 OR MIT
 - `tokio 1.55.0` - MIT
@@ -461,6 +465,7 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 - `tokio-util 0.7.20` - MIT
 - `tokio-websockets 0.13.4` - MIT
 - `toml 0.8.23` - MIT OR Apache-2.0
+- `toml 1.2.3+spec-1.1.0` - MIT OR Apache-2.0
 - `toml_datetime 0.6.11` - MIT OR Apache-2.0
 - `toml_datetime 1.1.3+spec-1.1.0` - MIT OR Apache-2.0
 - `toml_edit 0.22.27` - MIT OR Apache-2.0
@@ -576,6 +581,7 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 - `winit 0.30.13` - Apache-2.0
 - `winnow 0.7.15` - MIT
 - `winnow 1.0.5` - MIT
+- `winresource 0.1.34` - MIT
 - `wl-clipboard-rs 0.9.5` - MIT OR Apache-2.0
 - `wmi 0.18.4` - MIT OR Apache-2.0
 - `writeable 0.6.4` - Unicode-3.0
@@ -4277,7 +4283,7 @@ Used by: `ipnet 2.12.3`
 
 ### Apache License 2.0 (`Apache-2.0`)
 
-Used by: `toml_datetime 1.1.3+spec-1.1.0`, `toml_edit 0.25.22+spec-1.1.0`, `toml_parser 1.1.7+spec-1.1.0`
+Used by: `serde_spanned 1.1.3`, `toml 1.2.3+spec-1.1.0`, `toml_datetime 1.1.3+spec-1.1.0`, `toml_edit 0.25.22+spec-1.1.0`, `toml_parser 1.1.7+spec-1.1.0`
 
 ````text
                                  Apache License
@@ -11555,7 +11561,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### BSD 3-Clause "New" or "Revised" License (`BSD-3-Clause`)
 
-Used by: `tiny-skia-path 0.11.4`, `tiny-skia 0.11.4`
+Used by: `tiny-skia-path 0.11.4`, `tiny-skia-path 0.12.0`, `tiny-skia 0.11.4`, `tiny-skia 0.12.0`
 
 ````text
 Copyright (c) 2011 Google Inc. All rights reserved.
@@ -13437,6 +13443,39 @@ THE SOFTWARE.
 
 ### MIT License (`MIT`)
 
+Used by: `winresource 0.1.34`
+
+````text
+Copyright 2016 Max Resch
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+````
+
+### MIT License (`MIT`)
+
 Used by: `synstructure 0.14.0`
 
 ````text
@@ -13542,6 +13581,35 @@ Used by: `tree_magic_mini 3.2.2`
 MIT License
 
 Copyright (c) 2017 Aaron Hancock
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+````
+
+### MIT License (`MIT`)
+
+Used by: `ico 0.6.0`
+
+````text
+MIT License
+
+Copyright (c) 2018 Matthew D. Steele
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

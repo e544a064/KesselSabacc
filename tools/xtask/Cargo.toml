@@ -13,8 +13,11 @@ name = "xtask"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+ico = "0.6"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+tiny-skia = "0.12"
 toml = "0.8"
 unicode-width = "0.2"
 walkdir = "2"

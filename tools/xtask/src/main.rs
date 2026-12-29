@@ -5,12 +5,44 @@ use std::process::ExitCode;
 
 use xtask::Severity;
 use xtask::check_workspace;
+use xtask::icons::generate_icons;
 
 fn main() -> ExitCode {
 	let mut args = std::env::args().skip(1);
 	let command = args.next();
+	if command.as_deref() == Some("icons") {
+		let first = args.next();
+		let (check, root_arg) = match first.as_deref() {
+			Some("--check") => (true, args.next()),
+			Some(_) => (false, first),
+			None => (false, None),
+		};
+		if check && args.next().is_some() {
+			eprintln!("usage: cargo run -p xtask -- icons [--check] [workspace-root]");
+			return ExitCode::from(2);
+		}
+		let root = match root_arg {
+			Some(value) => PathBuf::from(value),
+			None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+		};
+		return match generate_icons(&root, check) {
+			Ok(count) => {
+				if check {
+					println!("icons: {count} files match");
+				} else {
+					println!("icons: wrote {count} files");
+				}
+				ExitCode::SUCCESS
+			}
+			Err(error) => {
+				eprintln!("icons: {error:#}");
+				ExitCode::FAILURE
+			}
+		};
+	}
 	if command.as_deref() != Some("style-check") {
 		eprintln!("usage: cargo run -p xtask -- style-check [workspace-root]");
+		eprintln!("       cargo run -p xtask -- icons [--check] [workspace-root]");
 		return ExitCode::from(2);
 	}
 	let root = match args.next() {

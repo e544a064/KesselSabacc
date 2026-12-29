@@ -16,6 +16,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Style gate
         run: cargo run -q -p xtask -- style-check
+      - name: Icon assets
+        run: cargo run -q -p xtask -- icons --check
       - name: Workspace tests
         run: cargo test --workspace
       - name: Release build

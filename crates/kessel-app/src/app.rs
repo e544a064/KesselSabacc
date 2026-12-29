@@ -36,6 +36,8 @@ use winit::keyboard::Key;
 use winit::keyboard::NamedKey;
 use winit::window::Window;
 use winit::window::WindowId;
+#[cfg(not(target_os = "android"))]
+use winit::window::Icon;
 
 use crate::art::*;
 use crate::platform::Platform;
@@ -161,6 +163,10 @@ impl Gfx {
 			. with_min_inner_size(LogicalSize::new(420.0, 320.0))
 		);
 		let window = Arc::new(event_loop.create_window(attributes).context("create window")?);
+		#[cfg(not(target_os = "android"))]
+		if let Some(icon) = load_window_icon() {
+			window.set_window_icon(Some(icon));
+		}
 		let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
 		let surface = instance.create_surface(window.clone()).context("create surface")?;
 		let adapter = (
@@ -320,6 +326,20 @@ fn logical_size_from_screen_rect(rect: Option<egui::Rect>, window_px: [f32; 2], 
 			[window_px[0] / scale, window_px[1] / scale]
 		}
 	}
+}
+
+#[cfg(not(target_os = "android"))]
+fn load_window_icon() -> Option<Icon> {
+	const BYTES: &[u8] = include_bytes!("../../../assets/icons/desktop/icon-128.png");
+	let decoder = png::Decoder::new(std::io::Cursor::new(BYTES));
+	let mut reader = decoder.read_info().ok()?;
+	let mut buffer = vec![0u8; reader.output_buffer_size()?];
+	let info = reader.next_frame(&mut buffer).ok()?;
+	if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+		return None;
+	}
+	let bytes = buffer.get(..info.buffer_size())?.to_vec();
+	Icon::from_rgba(bytes, info.width, info.height).ok()
 }
 
 fn parse_prefs(text: &str) -> (String, CardStyle) {

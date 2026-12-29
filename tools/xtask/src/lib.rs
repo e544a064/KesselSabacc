@@ -6,4 +6,5 @@ pub use check::Severity;
 pub use check::Violation;
 
 pub mod check;
+pub mod icons;
 pub mod lexer;

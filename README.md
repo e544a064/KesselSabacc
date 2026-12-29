@@ -135,12 +135,28 @@ A missing or empty `--data-dir` value prints usage and exits with code 2.
 | `tools/xtask` | Read-only style checker implementing `rust-style-differences.md`. |
 | `RULES.md` | The implemented rules, including all interpretation choices. |
 
+## Icons
+
+Icons are generated from the same sand card-back geometry and palette as the in-game card
+back:
+
+- Desktop: transparent sand card back with multi-size PNGs, a Windows `.ico`, and a macOS
+  `.icns` under `assets/icons/desktop/`. Windows builds embed the `.ico` and version info
+  through `crates/kessel-app/build.rs`; other desktop builds set a PNG window icon at
+  runtime.
+- Android: adaptive icon with a black star-dot background, sand card-back foreground,
+  and monochrome layer, plus legacy launcher PNGs for API 24-25.
+- Regenerate after changing the icon geometry with `cargo run -p xtask -- icons`; use
+  `--check` in CI to verify the checked-in assets are current.
+
 ## Tests and checks
 
 ```powershell
 cargo test --workspace
 # Read-only style gate implementing rust-style-differences.md:
 cargo run -p xtask -- style-check
+# Verify checked-in desktop/Android icons match the generator:
+cargo run -p xtask -- icons --check
 # Build the Android debug APK (requires the Android prerequisites above):
 cd android && ./gradlew assembleDebug -PrustTargets=x86_64 --no-daemon
 # Real-network checks (need internet access to the public n0 relays):
