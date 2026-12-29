@@ -332,6 +332,7 @@ impl PanelMetrics {
 
 #[derive(Default)]
 pub struct SceneOut {
+	pub background: Vec<Shape>,
 	pub shapes: Vec<Shape>,
 	pub texts: Vec<SceneText>,
 }
@@ -752,15 +753,23 @@ impl TableScreen {
 		let since_change = now.duration_since(self.session.last_change).as_secs_f32();
 		let pop = 1.0 + 0.06 * (1.0 - (since_change / DIE_POP_SECONDS).clamp(0.0, 1.0)).powi(2);
 
-		// Table felt.
-		shapes.push(Shape::rect([w * 0.5, h * 0.5], [w + 4.0, h + 4.0], 0.0, BG_DARK));
-		shapes.push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.62, h * 0.70], FELT));
-		shapes.push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.54, h * 0.60], FELT_LIGHT.with_alpha(0.55)));
-		shapes.push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.50, h * 0.55], FELT.with_alpha(0.75)));
-		// Faint table ring behind the piles.
+		// Table felt and ring are static for a given screen size; the renderer caches them.
+		out
+		. background
+		. push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.62, h * 0.70], FELT));
+		out
+		. background
+		. push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.54, h * 0.60], FELT_LIGHT.with_alpha(0.55)));
+		out
+		. background
+		. push(Shape::ellipse([w * 0.5, h * 0.52], [w * 0.50, h * 0.55], FELT.with_alpha(0.75)));
 		let ring_center = layout.map(layout.ring_center);
-		shapes.push(Shape::ellipse(ring_center, [layout.sc(150.0), layout.sc(74.0)], GOLD.with_alpha(0.07)));
-		shapes.push(Shape::ellipse(ring_center, [layout.sc(144.0), layout.sc(68.0)], FELT.with_alpha(0.9)));
+		out
+		. background
+		. push(Shape::ellipse(ring_center, [layout.sc(150.0), layout.sc(74.0)], GOLD.with_alpha(0.07)));
+		out
+		. background
+		. push(Shape::ellipse(ring_center, [layout.sc(144.0), layout.sc(68.0)], FELT.with_alpha(0.9)));
 		let _ = s;
 
 		// Reveal flip animation progress.

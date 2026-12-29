@@ -11,7 +11,6 @@ use kessel_render::Shape;
 
 // ---- palette (sRGB) -------------------------------------------------------------
 
-pub const BG_DARK: Color = Color::rgb(0.030, 0.035, 0.058);
 pub const FELT: Color = Color::rgb(0.045, 0.085, 0.095);
 pub const FELT_LIGHT: Color = Color::rgb(0.075, 0.135, 0.135);
 pub const PANEL: Color = Color::rgba(0.085, 0.105, 0.15, 0.86);

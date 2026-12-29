@@ -527,3 +527,188 @@ fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
 		usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
 	})
 }
+
+/// Offscreen colour target plus a full-screen linear blit pipeline.
+/// Used for lower-resolution rendering on mobile GPUs and software rasterizers.
+pub struct ScaledTarget {
+	pipeline: wgpu::RenderPipeline,
+	bind_group_layout: wgpu::BindGroupLayout,
+	sampler: wgpu::Sampler,
+	texture: wgpu::Texture,
+	view: wgpu::TextureView,
+	bind_group: wgpu::BindGroup,
+	width: u32,
+	height: u32,
+}
+
+impl ScaledTarget {
+	pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) -> ScaledTarget {
+		let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+			label: Some("kessel blit shader"),
+			source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
+		});
+		let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("kessel blit bind group layout"),
+			entries: &[
+				wgpu::BindGroupLayoutEntry {
+					binding: 0,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Texture {
+						sample_type: wgpu::TextureSampleType::Float { filterable: true },
+						view_dimension: wgpu::TextureViewDimension::D2,
+						multisampled: false,
+					},
+					count: None,
+				},
+				wgpu::BindGroupLayoutEntry {
+					binding: 1,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+					count: None,
+				},
+			],
+		});
+		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+			label: Some("kessel blit pipeline layout"),
+			bind_group_layouts: &[Some(&bind_group_layout)],
+			immediate_size: 0,
+		});
+		let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("kessel blit pipeline"),
+			layout: Some(&pipeline_layout),
+			vertex: wgpu::VertexState {
+				module: &shader,
+				entry_point: Some("vs_main"),
+				compilation_options: wgpu::PipelineCompilationOptions::default(),
+				buffers: &[],
+			},
+			primitive: wgpu::PrimitiveState::default(),
+			fragment: Some(wgpu::FragmentState {
+				module: &shader,
+				entry_point: Some("fs_main"),
+				compilation_options: wgpu::PipelineCompilationOptions::default(),
+				targets: &[Some(wgpu::ColorTargetState {
+					format,
+					blend: None,
+					write_mask: wgpu::ColorWrites::ALL,
+				})],
+			}),
+			depth_stencil: None,
+			multisample: wgpu::MultisampleState::default(),
+			multiview_mask: None,
+			cache: None,
+		});
+		let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+			label: Some("kessel blit sampler"),
+			mag_filter: wgpu::FilterMode::Linear,
+			min_filter: wgpu::FilterMode::Linear,
+			..Default::default()
+		});
+		let texture = create_target_texture(device, format, width, height);
+		let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+		let bind_group = create_target_bind_group(device, &bind_group_layout, &view, &sampler);
+		ScaledTarget {
+			pipeline,
+			bind_group_layout,
+			sampler,
+			texture,
+			view,
+			bind_group,
+			width,
+			height,
+		}
+	}
+
+	pub fn resize(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, width: u32, height: u32) {
+		if width == self.width && height == self.height {
+			return;
+		}
+		self.texture = create_target_texture(device, format, width, height);
+		self.view = self.texture.create_view(&wgpu::TextureViewDescriptor::default());
+		self.bind_group = create_target_bind_group(
+			device,
+			&self.bind_group_layout,
+			&self.view,
+			&self.sampler,
+		);
+		self.width = width;
+		self.height = height;
+	}
+
+	pub fn view(&self) -> &wgpu::TextureView {
+		&self.view
+	}
+
+	pub fn size(&self) -> [u32; 2] {
+		[self.width, self.height]
+	}
+
+	pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+		pass.set_pipeline(&self.pipeline);
+		pass.set_bind_group(0, &self.bind_group, &[]);
+		pass.draw(0..3, 0..1);
+	}
+}
+
+fn create_target_texture(
+	device: &wgpu::Device,
+	format: wgpu::TextureFormat,
+	width: u32,
+	height: u32,
+) -> wgpu::Texture {
+	device.create_texture(&wgpu::TextureDescriptor {
+		label: Some("kessel scaled target"),
+		size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+		mip_level_count: 1,
+		sample_count: 1,
+		dimension: wgpu::TextureDimension::D2,
+		format,
+		usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+		view_formats: &[],
+	})
+}
+
+fn create_target_bind_group(
+	device: &wgpu::Device,
+	layout: &wgpu::BindGroupLayout,
+	view: &wgpu::TextureView,
+	sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+	device.create_bind_group(&wgpu::BindGroupDescriptor {
+		label: Some("kessel blit bind group"),
+		layout,
+		entries: &[
+			wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+			wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+		],
+	})
+}
+
+const BLIT_SHADER: &str = r#"
+struct VertexOut {
+	@builtin(position) position: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
+	var positions = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let position = positions[index];
+	var out: VertexOut;
+	out.position = vec4<f32>(position, 0.0, 1.0);
+	out.uv = vec2<f32>(position.x * 0.5 + 0.5, 0.5 - position.y * 0.5);
+	return out;
+}
+
+@group(0) @binding(0) var source_texture: texture_2d<f32>;
+@group(0) @binding(1) var source_sampler: sampler;
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+	return textureSample(source_texture, source_sampler, in.uv);
+}
+"#;

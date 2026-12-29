@@ -43,7 +43,7 @@ Environment variables:
 | Variable | Effect |
 | --- | --- |
 | `KESSEL_DATA_DIR` | Override the data directory (identity key + saved display name and card style). Handy for running two instances on one PC during testing. |
-| `KESSEL_FPS_LOG` | When set, prints average FPS and frame time to stderr every 120 frames. |
+| `KESSEL_FPS_LOG` | When set, prints average FPS and frame-time breakdown once per second to stderr. On Android, creating a `fpslog` file in the app data directory enables the same log in logcat. |
 | `KESSEL_TOUCH_UI` | Desktop testing switch: forces the touch/portrait UI rules (44 dp targets, tap wording, touch key hint minimums). |
 
 ## Build and run on Android
@@ -165,11 +165,11 @@ Covered automatically:
   draft, a client drop and reconnect to the same seat, round summaries reaching the client;
   lobby approval/decline; table-full and late-join rejection; the ignored tests exercise
   the public n0 relay + invite `kessel2:` path end to end.
-- **kessel-app (17 tests):** data-directory precedence and portable mode, prefs
+- **kessel-app (18 tests):** data-directory precedence and portable mode, prefs
   parsing/backward compatibility, action banner wording, animation deadlines, presentation
   pacing, safe-area/modal fitting math, landscape and portrait layout invariants,
   back-button overlay/leave-confirm ordering, discard-flight previous-top/empty-pile
-  holding, and portrait chip-flight tile-centre geometry.
+  holding, portrait chip-flight tile-centre geometry, and scaled render-target sizing.
 - **xtask (11 tests):** style-gate fixture coverage.
 
 Manual/visual checks performed:
@@ -192,13 +192,19 @@ Manual/visual checks performed:
 ## Performance (measured on the Windows dev machine)
 
 - Release build at a 1904x1041 client area on the solo table: redraws are paced at 60 Hz
-  and the `KESSEL_FPS_LOG` counter reads ~58 fps / 17.1 ms per frame including the pacing
+  and the `KESSEL_FPS_LOG` counter reads ~57 fps / 17.5 ms per frame including the pacing
   wait. Uncapped (before pacing was added) the same frame took ~0.45 ms of CPU/GPU work
   (about 2200 fps), so the game is far below the frame budget at 1080p.
 - Debug build, 1000x640 window, solo game: interactions are responsive; bot turns pause
   ~0.6 s by design so their moves can be followed.
-- The Android emulator uses software graphics (`swiftshader_indirect`), so its frame rate
-  is not representative of real phones.
+- Android uses FIFO presentation with continuous redraw instead of the desktop timer, an
+  adaptive internal render scale (0.5x-1.0x), and a cached static felt/ring background.
+  Before those changes the software-rendered emulator (`swiftshader_indirect`, 960x2220)
+  measured ~34 fps on the menu and ~42 fps on the solo table; after them it holds ~60 fps
+  on both at 0.5x internal scale (480x1110), with UI/command work around 2 ms and the
+  rest of the 16.7 ms frame spent waiting on the software GPU. Hardware GPUs start at
+  full resolution and step down only if frames stay slower than ~56 fps.
+- The Android emulator uses software graphics, so frame rate on real phones will differ.
 
 ## Android status and limitations
 

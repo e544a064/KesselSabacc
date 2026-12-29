@@ -23,6 +23,7 @@ use kessel_net::spawn_client_online;
 use kessel_net::spawn_host;
 use kessel_proto::LobbyState;
 use kessel_proto::SeatKind;
+use kessel_render::ScaledTarget;
 use kessel_render::SceneRenderer;
 use kessel_render::Shape;
 use winit::application::ApplicationHandler;
@@ -49,6 +50,9 @@ use crate::ui::Viewport;
 const BUY_IN_CREDITS: u32 = 100;
 const SOLO_BOT_DELAY_MS: u64 = 600;
 const HOST_BOT_DELAY_MS: u64 = 700;
+const ANDROID_MIN_RENDER_SCALE: f32 = 0.5;
+const ANDROID_RENDER_SCALE_STEP: f32 = 0.1;
+const ANDROID_SLOW_FRAME_SECONDS: f32 = 0.0178;
 
 pub struct App {
 	runtime: tokio::runtime::Runtime,
@@ -59,14 +63,22 @@ pub struct App {
 	card_style: CardStyle,
 	platform: Platform,
 	gfx: Option<Gfx>,
+	background: Option<BackgroundCache>,
+	background_kind: u8,
 	screen: Screen,
 	toast: Option<(String, Instant)>,
 	started: Instant,
 	fps_log: bool,
 	fps_frames: u32,
 	fps_elapsed: f32,
+	fps_acquire_elapsed: f32,
+	fps_ui_elapsed: f32,
+	fps_submit_elapsed: f32,
+	fps_present_elapsed: f32,
 	fps_last: Instant,
 	next_frame: Instant,
+	scale_cooldown: u32,
+	slow_windows: u32,
 }
 
 enum Screen {
@@ -117,12 +129,23 @@ struct ClientLobby {
 	status: Option<String>,
 }
 
+type BackgroundKey = (u8, [u32; 2], [u32; 2], [u32; 4]);
+
+struct BackgroundCache {
+	target: ScaledTarget,
+	scene: SceneRenderer,
+	key: BackgroundKey,
+	size: [u32; 2],
+}
+
 struct Gfx {
 	window: Arc<Window>,
 	surface: wgpu::Surface<'static>,
 	device: wgpu::Device,
 	queue: wgpu::Queue,
 	config: wgpu::SurfaceConfiguration,
+	render_scale: f32,
+	offscreen: Option<ScaledTarget>,
 	scene: SceneRenderer,
 	egui_ctx: EguiContext,
 	egui_state: egui_winit::State,
@@ -149,6 +172,17 @@ impl Gfx {
 			}))
 			. context("no suitable graphics adapter")?
 		);
+		let adapter_info = adapter.get_info();
+		let adapter_name = adapter_info.name.to_ascii_lowercase();
+		let software_name = (
+			adapter_name.contains("swiftshader")
+			|| adapter_name.contains("emulator")
+			|| adapter_name.contains("llvmpipe")
+			|| adapter_name.contains("software")
+		);
+		let software_renderer = (
+			matches!(adapter_info.device_type, wgpu::DeviceType::Cpu) || software_name
+		);
 		let limits = adapter.limits();
 		let (device, queue) = (
 			pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -164,18 +198,29 @@ impl Gfx {
 			matches!(format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb)
 		};
 		let format = caps.formats.iter().copied().find(|format| is_srgb(*format)).unwrap_or(caps.formats[0]);
+		let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+			wgpu::PresentMode::Fifo
+		} else {
+			wgpu::PresentMode::AutoVsync
+		};
 		let config = wgpu::SurfaceConfiguration {
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
 			format,
 			color_space: wgpu::SurfaceColorSpace::Auto,
 			width: size.width.max(1),
 			height: size.height.max(1),
-			present_mode: wgpu::PresentMode::AutoVsync,
+			present_mode,
 			alpha_mode: caps.alpha_modes[0],
 			view_formats: Vec::new(),
-			desired_maximum_frame_latency: 2,
+			desired_maximum_frame_latency: 1,
 		};
 		surface.configure(&device, &config);
+		let render_scale = if cfg!(target_os = "android") && software_renderer {
+			ANDROID_MIN_RENDER_SCALE
+		} else {
+			1.0
+		};
+		let offscreen = create_scaled_target(&device, format, config.width, config.height, render_scale);
 		let scene = SceneRenderer::new(&device, format);
 		let egui_ctx = EguiContext::default();
 		apply_theme(&egui_ctx);
@@ -197,7 +242,19 @@ impl Gfx {
 				predictable_texture_filtering: false,
 			},
 		);
-		Ok(Gfx { window, surface, device, queue, config, scene, egui_ctx, egui_state, egui_renderer })
+		Ok(Gfx {
+			window,
+			surface,
+			device,
+			queue,
+			config,
+			render_scale,
+			offscreen,
+			scene,
+			egui_ctx,
+			egui_state,
+			egui_renderer,
+		})
 	}
 
 	fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -207,7 +264,50 @@ impl Gfx {
 		self.config.width = size.width;
 		self.config.height = size.height;
 		self.surface.configure(&self.device, &self.config);
+		if let Some(target) = &mut self.offscreen {
+			let [width, height] = scaled_size(size.width, size.height, self.render_scale);
+			target.resize(&self.device, self.config.format, width, height);
+		}
 	}
+
+	fn set_render_scale(&mut self, scale: f32) {
+		let scale = scale.clamp(ANDROID_MIN_RENDER_SCALE, 1.0);
+		if (scale - self.render_scale).abs() < 0.001 {
+			return;
+		}
+		self.render_scale = scale;
+		if scale >= 0.999 {
+			self.offscreen = None;
+			return;
+		}
+		let [width, height] = scaled_size(self.config.width, self.config.height, scale);
+		if let Some(target) = &mut self.offscreen {
+			target.resize(&self.device, self.config.format, width, height);
+		} else {
+			self.offscreen = Some(ScaledTarget::new(&self.device, self.config.format, width, height));
+		}
+	}
+}
+
+fn scaled_size(width: u32, height: u32, scale: f32) -> [u32; 2] {
+	[
+		((width.max(1) as f32) * scale).round().max(1.0) as u32,
+		((height.max(1) as f32) * scale).round().max(1.0) as u32,
+	]
+}
+
+fn create_scaled_target(
+	device: &wgpu::Device,
+	format: wgpu::TextureFormat,
+	width: u32,
+	height: u32,
+	scale: f32,
+) -> Option<ScaledTarget> {
+	if scale >= 0.999 {
+		return None;
+	}
+	let [scaled_width, scaled_height] = scaled_size(width, height, scale);
+	Some(ScaledTarget::new(device, format, scaled_width, scaled_height))
 }
 
 fn parse_prefs(text: &str) -> (String, CardStyle) {
@@ -234,6 +334,7 @@ impl App {
 			. expect("tokio runtime")
 		);
 		let directory = crate::paths::default_data_directory(data_dir_override);
+		let fps_marker = directory.as_ref().map(|dir| dir.join("fpslog").is_file()).unwrap_or(false);
 		let (identity, prefs_path, initial_name, initial_style, prefs_error) = match directory {
 			Some(dir) => {
 				let (identity, identity_error) = match load_or_create_identity(&dir) {
@@ -272,14 +373,22 @@ impl App {
 			card_style: initial_style,
 			platform,
 			gfx: None,
+			background: None,
+			background_kind: 1,
 			screen: Screen::Menu,
 			toast: prefs_error.map(|text| (text, Instant::now())),
 			started: Instant::now(),
-			fps_log: std::env::var_os("KESSEL_FPS_LOG").is_some(),
+			fps_log: std::env::var_os("KESSEL_FPS_LOG").is_some() || fps_marker,
 			fps_frames: 0,
 			fps_elapsed: 0.0,
+			fps_acquire_elapsed: 0.0,
+			fps_ui_elapsed: 0.0,
+			fps_submit_elapsed: 0.0,
+			fps_present_elapsed: 0.0,
 			fps_last: Instant::now(),
 			next_frame: Instant::now(),
+			scale_cooldown: 1,
+			slow_windows: 0,
 		}
 	}
 
@@ -533,6 +642,7 @@ impl App {
 	// ---- frame -------------------------------------------------------------------
 
 	fn frame(&mut self) {
+		let frame_start = Instant::now();
 		self.pump();
 		// Acquire the swap chain image before running the UI so a skipped frame never drops
 		// unstaged texture deltas.
@@ -551,6 +661,7 @@ impl App {
 				_ => return,
 			}
 		};
+		let acquire_done = Instant::now();
 		let (logical_size, insets, raw_input, egui_ctx) = {
 			let Some(gfx) = self.gfx.as_mut() else {
 				return;
@@ -572,31 +683,65 @@ impl App {
 			full_output.textures_delta.clear();
 			return;
 		};
-		let ppp = full_output.pixels_per_point;
+		let window_ppp = full_output.pixels_per_point;
 		gfx.egui_state.handle_platform_output(&gfx.window, full_output.platform_output);
-		let primitives = egui_ctx.tessellate(full_output.shapes, ppp);
-		let screen_descriptor = egui_wgpu::ScreenDescriptor {
-			size_in_pixels: [gfx.config.width, gfx.config.height],
-			pixels_per_point: ppp,
-		};
+		let primitives = egui_ctx.tessellate(full_output.shapes, window_ppp);
 		for (id, deltas) in &full_output.textures_delta.set {
 			for delta in deltas {
 				gfx.egui_renderer.update_texture(&gfx.device, &gfx.queue, *id, delta);
 			}
 		}
-		let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+		let ui_done = Instant::now();
+		let surface_view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
 		let mut encoder = (
 			gfx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kessel frame") })
 		);
-		// Linear clear colour matching the menu backdrop.
+		// Linear clear colour matching the background felt.
 		let clear = wgpu::Color { r: 0.0024, g: 0.0027, b: 0.0046, a: 1.0 };
-		{
+		let (target_width, target_height, target_scale) = if let Some(target) = gfx.offscreen.as_ref() {
+			let [width, height] = target.size();
+			(width, height, width as f32 / gfx.config.width.max(1) as f32)
+		} else {
+			(gfx.config.width, gfx.config.height, 1.0)
+		};
+		let render_ppp = window_ppp * target_scale;
+		let screen_descriptor = egui_wgpu::ScreenDescriptor {
+			size_in_pixels: [target_width, target_height],
+			pixels_per_point: render_ppp,
+		};
+		let background_key: BackgroundKey = (
+			self.background_kind,
+			[target_width, target_height],
+			[logical_size[0].to_bits(), logical_size[1].to_bits()],
+			[
+				viewport.insets.left.to_bits(),
+				viewport.insets.top.to_bits(),
+				viewport.insets.right.to_bits(),
+				viewport.insets.bottom.to_bits(),
+			],
+		);
+		let rebuild_background = match &self.background {
+			Some(cache) => cache.key != background_key || cache.size != [target_width, target_height],
+			None => true,
+		};
+		if rebuild_background {
+			self.background = Some(BackgroundCache {
+				target: ScaledTarget::new(&gfx.device, gfx.config.format, target_width, target_height),
+				scene: SceneRenderer::new(&gfx.device, gfx.config.format),
+				key: background_key,
+				size: [target_width, target_height],
+			});
+			let BackgroundCache { target, scene, .. } = self.background.as_mut().unwrap();
+			let background_view = target.view();
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("kessel scene pass"),
+				label: Some("kessel background pass"),
 				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: &view,
+					view: background_view,
 					resolve_target: None,
-					ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+					ops: wgpu::Operations {
+						load: wgpu::LoadOp::Clear(clear),
+						store: wgpu::StoreOp::Store,
+					},
 					depth_slice: None,
 				})],
 				depth_stencil_attachment: None,
@@ -604,20 +749,62 @@ impl App {
 				occlusion_query_set: None,
 				multiview_mask: None,
 			});
-			if !out.shapes.is_empty() {
-				gfx.scene.draw(&gfx.device, &gfx.queue, &mut pass, &out.shapes, logical_size, ppp);
+			if !out.background.is_empty() {
+				scene.draw(
+					&gfx.device,
+					&gfx.queue,
+					&mut pass,
+					&out.background,
+					logical_size,
+					render_ppp,
+				);
 			}
 		}
-		let user_buffers = (
-			gfx
-			. egui_renderer
-			. update_buffers(&gfx.device, &gfx.queue, &mut encoder, &primitives, &screen_descriptor)
+		let offscreen_view = gfx.offscreen.as_ref().map(|target| target.view());
+		let target_view = offscreen_view.unwrap_or(&surface_view);
+		{
+			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+				label: Some("kessel scene pass"),
+				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+					view: target_view,
+					resolve_target: None,
+					ops: wgpu::Operations {
+						load: wgpu::LoadOp::Clear(clear),
+						store: wgpu::StoreOp::Store,
+					},
+					depth_slice: None,
+				})],
+				depth_stencil_attachment: None,
+				timestamp_writes: None,
+				occlusion_query_set: None,
+				multiview_mask: None,
+			});
+			if let Some(cache) = self.background.as_ref() {
+				cache.target.draw(&mut pass);
+			}
+			if !out.shapes.is_empty() {
+				gfx.scene.draw(
+					&gfx.device,
+					&gfx.queue,
+					&mut pass,
+					&out.shapes,
+					logical_size,
+					render_ppp,
+				);
+			}
+		}
+		let user_buffers = gfx.egui_renderer.update_buffers(
+			&gfx.device,
+			&gfx.queue,
+			&mut encoder,
+			&primitives,
+			&screen_descriptor,
 		);
 		{
 			let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some("kessel egui pass"),
 				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: &view,
+					view: target_view,
 					resolve_target: None,
 					ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
 					depth_slice: None,
@@ -630,33 +817,92 @@ impl App {
 			let mut pass = pass.forget_lifetime();
 			gfx.egui_renderer.render(&mut pass, &primitives, &screen_descriptor);
 		}
+		if let Some(target) = gfx.offscreen.as_ref() {
+			let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+				label: Some("kessel blit pass"),
+				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+					view: &surface_view,
+					resolve_target: None,
+					ops: wgpu::Operations {
+						load: wgpu::LoadOp::Clear(clear),
+						store: wgpu::StoreOp::Store,
+					},
+					depth_slice: None,
+				})],
+				depth_stencil_attachment: None,
+				timestamp_writes: None,
+				occlusion_query_set: None,
+				multiview_mask: None,
+			});
+			let mut pass = pass.forget_lifetime();
+			target.draw(&mut pass);
+		}
 		let mut buffers = user_buffers;
 		buffers.push(encoder.finish());
 		gfx.queue.submit(buffers);
+		let submit_done = Instant::now();
 		gfx.window.pre_present_notify();
 		gfx.queue.present(frame);
+		let present_time = submit_done.elapsed();
 		let freed: Vec<egui::TextureId> = full_output.textures_delta.free.iter().copied().collect();
 		for id in freed {
 			gfx.egui_renderer.free_texture(&id);
 		}
 		full_output.textures_delta.clear();
-		if self.fps_log {
-			let now = Instant::now();
-			self.fps_elapsed += now.duration_since(self.fps_last).as_secs_f32();
-			self.fps_last = now;
-			self.fps_frames += 1;
-			if self.fps_frames >= 120 {
-				let frames = self.fps_frames as f32;
+		let now = Instant::now();
+		self.fps_elapsed += now.duration_since(self.fps_last).as_secs_f32();
+		self.fps_last = now;
+		self.fps_frames += 1;
+		self.fps_acquire_elapsed += acquire_done.duration_since(frame_start).as_secs_f32();
+		self.fps_ui_elapsed += ui_done.duration_since(acquire_done).as_secs_f32();
+		self.fps_submit_elapsed += submit_done.duration_since(ui_done).as_secs_f32();
+		self.fps_present_elapsed += present_time.as_secs_f32();
+		if self.fps_elapsed >= 1.0 {
+			let frames = self.fps_frames as f32;
+			if self.fps_log {
+				let (window_w, window_h) = (gfx.config.width, gfx.config.height);
 				eprintln!(
-					"fps {:.1}  avg frame {:.2} ms  ({}x{})",
+					"fps {:.1}  interval {:.2} ms  acq {:.2}  ui {:.2}  submit {:.2}  present {:.2}  ({}x{} -> {}x{} scale {:.2})",
 					frames / self.fps_elapsed,
 					self.fps_elapsed * 1000.0 / frames,
-					gfx.config.width,
-					gfx.config.height
+					self.fps_acquire_elapsed * 1000.0 / frames,
+					self.fps_ui_elapsed * 1000.0 / frames,
+					self.fps_submit_elapsed * 1000.0 / frames,
+					self.fps_present_elapsed * 1000.0 / frames,
+					window_w,
+					window_h,
+					target_width,
+					target_height,
+					target_scale,
 				);
-				self.fps_frames = 0;
-				self.fps_elapsed = 0.0;
 			}
+			if cfg!(target_os = "android") {
+				let interval = self.fps_elapsed / frames;
+				if self.scale_cooldown > 0 {
+					self.scale_cooldown -= 1;
+				} else if (
+					interval > ANDROID_SLOW_FRAME_SECONDS
+					&& gfx.render_scale > ANDROID_MIN_RENDER_SCALE
+				) {
+					self.slow_windows += 1;
+					if self.slow_windows >= 2 {
+						let next_scale = (
+							gfx.render_scale - ANDROID_RENDER_SCALE_STEP
+						).max(ANDROID_MIN_RENDER_SCALE);
+						gfx.set_render_scale(next_scale);
+						self.slow_windows = 0;
+						self.scale_cooldown = 1;
+					}
+				} else {
+					self.slow_windows = 0;
+				}
+			}
+			self.fps_frames = 0;
+			self.fps_elapsed = 0.0;
+			self.fps_acquire_elapsed = 0.0;
+			self.fps_ui_elapsed = 0.0;
+			self.fps_submit_elapsed = 0.0;
+			self.fps_present_elapsed = 0.0;
 		}
 	}
 
@@ -667,9 +913,10 @@ impl App {
 		let [w, _] = viewport.content_size();
 
 		// Menu-style backdrop for everything except the table.
-		if !matches!(self.screen, Screen::Table(_)) {
+		self.background_kind = if matches!(self.screen, Screen::Table(_)) { 2 } else { 1 };
+		if self.background_kind == 1 {
 			let [full_w, full_h] = viewport.size;
-			menu_backdrop(&mut out.shapes, full_w, full_h, now.duration_since(self.started).as_secs_f32());
+			menu_backdrop(out, full_w, full_h, now.duration_since(self.started).as_secs_f32());
 		}
 
 		let runtime_handle = self.runtime.handle().clone();
@@ -867,10 +1114,23 @@ impl ApplicationHandler for App {
 	}
 
 	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-		// Pace redraws at ~60 Hz instead of spinning when the presentation queue does not vsync.
+		if cfg!(target_os = "android") {
+			// Android FIFO presentation paces frames to the display refresh.
+			if let Some(gfx) = &self.gfx {
+				gfx.window.request_redraw();
+				event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+			} else {
+				event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+			}
+			return;
+		}
 		let now = Instant::now();
+		let period = Duration::from_micros(16_666);
 		if now >= self.next_frame {
-			self.next_frame = now + Duration::from_micros(16_666);
+			self.next_frame += period;
+			if self.next_frame <= now {
+				self.next_frame = now + period;
+			}
 			if let Some(gfx) = &self.gfx {
 				gfx.window.request_redraw();
 			}
@@ -908,15 +1168,20 @@ fn apply_theme(ctx: &EguiContext) {
 	});
 }
 
-fn menu_backdrop(shapes: &mut Vec<Shape>, w: f32, h: f32, seconds: f32) {
-	shapes.push(Shape::rect([w * 0.5, h * 0.5], [w + 4.0, h + 4.0], 0.0, BG_DARK));
-	shapes.push(Shape::ellipse([w * 0.5, h * 0.58], [w * 0.60, h * 0.68], FELT.with_alpha(0.55)));
-	shapes.push(Shape::ellipse([w * 0.5, h * 0.58], [w * 0.48, h * 0.52], FELT_LIGHT.with_alpha(0.22)));
+fn menu_backdrop(out: &mut SceneOut, w: f32, h: f32, seconds: f32) {
+	out
+	. background
+	. push(Shape::ellipse([w * 0.5, h * 0.58], [w * 0.60, h * 0.68], FELT.with_alpha(0.55)));
+	out
+	. background
+	. push(Shape::ellipse([w * 0.5, h * 0.58], [w * 0.48, h * 0.52], FELT_LIGHT.with_alpha(0.22)));
 	for index in 0..30 {
 		let x = ((index as f32 * 0.618_034 + 0.11) % 1.0) * w;
 		let y = ((index as f32 * 0.377_1 + 0.07) % 1.0) * h;
 		let twinkle = 0.22 + 0.22 * (seconds * (0.35 + (index % 5) as f32 * 0.11) + index as f32).sin();
-		shapes.push(Shape::circle([x, y], 1.2 + (index % 3) as f32 * 0.6, GOLD.with_alpha(twinkle)));
+		out
+		. shapes
+		. push(Shape::circle([x, y], 1.2 + (index % 3) as f32 * 0.6, GOLD.with_alpha(twinkle)));
 	}
 }
 
@@ -1678,6 +1943,14 @@ mod tests {
 			parse_prefs("Dan\ncards=unknown\n"),
 			("Dan".to_string(), CardStyle::Reference),
 		);
+	}
+
+	#[test]
+	fn scaled_render_size_rounds_and_never_collapses() {
+		assert_eq!(scaled_size(960, 2220, 0.5), [480, 1110]);
+		assert_eq!(scaled_size(1280, 760, 1.0), [1280, 760]);
+		assert_eq!(scaled_size(1, 1, 0.5), [1, 1]);
+		assert_eq!(scaled_size(393, 807, 0.65), [255, 525]);
 	}
 }
 
