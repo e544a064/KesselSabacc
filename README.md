@@ -137,15 +137,16 @@ A missing or empty `--data-dir` value prints usage and exits with code 2.
 
 ## Icons
 
-Icons are generated from the same sand card-back geometry and palette as the in-game card
-back:
+Icons are generated from the same sand Sylop symbol geometry and palette as the in-game
+card glyph:
 
-- Desktop: transparent sand card back with multi-size PNGs, a Windows `.ico`, and a macOS
-  `.icns` under `assets/icons/desktop/`. Windows builds embed the `.ico` and version info
-  through `crates/kessel-app/build.rs`; other desktop builds set a PNG window icon at
-  runtime.
-- Android: adaptive icon with a black star-dot background, sand card-back foreground,
-  and monochrome layer, plus legacy launcher PNGs for API 24-25.
+- Desktop: black canvas with the sand Sylop emblem, generated as multi-size PNGs, a
+  Windows `.ico`, and a macOS `.icns` under `assets/icons/desktop/`. The diamond tips touch
+  the top and bottom edges. Windows builds embed the `.ico` and version info through
+  `crates/kessel-app/build.rs`; other desktop builds set a PNG window icon at runtime.
+- Android: adaptive icon with a solid black background, sand Sylop foreground sized to
+  the 72 dp visible viewport (diamond tips at the top/bottom mask edges), and a monochrome
+  layer, plus legacy launcher PNGs for API 24-25.
 - Regenerate after changing the icon geometry with `cargo run -p xtask -- icons`; use
   `--check` in CI to verify the checked-in assets are current.
 
@@ -187,7 +188,8 @@ Covered automatically:
   back-button overlay/leave-confirm ordering, discard-flight previous-top/empty-pile
   holding, portrait chip-flight tile-centre geometry, scaled render-target sizing, and
   first-frame logical-size handling across Android surface recreation.
-- **xtask (11 tests):** style-gate fixture coverage.
+- **xtask (14 tests):** style-gate fixture coverage plus Sylop icon geometry, edge-tip
+  placement and legacy-mask checks.
 
 Manual/visual checks performed:
 
@@ -231,9 +233,8 @@ Manual/visual checks performed:
 - Android backgrounding pauses rendering and can interrupt online play. A hosted table is
   not a foreground service and may lose clients while backgrounded; the client reconnect
   window is short (about 11 seconds). There is no saved/resumable match.
-- Only the debug APK is configured out of the box; release signing, Play Store packaging,
-  adaptive/splash icons beyond the vector launcher icon, and real-device performance
-  testing remain release work.
+- Only the debug APK is configured out of the box; release signing, Play Store packaging
+  assets, and real-device performance testing remain release work.
 - Emulator testing covers layout, input, lifecycle, clipboard and safe areas. Wi-Fi/mobile
   handoff and long online sessions still need physical-device verification.
 
