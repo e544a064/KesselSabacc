@@ -310,6 +310,18 @@ fn create_scaled_target(
 	Some(ScaledTarget::new(device, format, scaled_width, scaled_height))
 }
 
+fn logical_size_from_screen_rect(rect: Option<egui::Rect>, window_px: [f32; 2], scale: f32) -> [f32; 2] {
+	match rect {
+		Some(rect) if rect.width() > 0.0 && rect.height() > 0.0 => {
+			[rect.width(), rect.height()]
+		}
+		_ => {
+			let scale = scale.max(0.1);
+			[window_px[0] / scale, window_px[1] / scale]
+		}
+	}
+}
+
 fn parse_prefs(text: &str) -> (String, CardStyle) {
 	let mut lines = text.lines();
 	let name = lines.next().unwrap_or("").trim().chars().take(20).collect();
@@ -641,9 +653,23 @@ impl App {
 
 	// ---- frame -------------------------------------------------------------------
 
+	fn sync_window_size(&mut self) {
+		let Some(gfx) = self.gfx.as_mut() else {
+			return;
+		};
+		let size = gfx.window.inner_size();
+		if size.width == 0 || size.height == 0 {
+			return;
+		}
+		if size.width != gfx.config.width || size.height != gfx.config.height {
+			gfx.resize(size);
+		}
+	}
+
 	fn frame(&mut self) {
 		let frame_start = Instant::now();
 		self.pump();
+		self.sync_window_size();
 		// Acquire the swap chain image before running the UI so a skipped frame never drops
 		// unstaged texture deltas.
 		let frame = {
@@ -666,12 +692,13 @@ impl App {
 			let Some(gfx) = self.gfx.as_mut() else {
 				return;
 			};
-			let ppp = gfx.egui_ctx.pixels_per_point();
 			let window_px = [gfx.config.width as f32, gfx.config.height as f32];
-			let size = [window_px[0] / ppp, window_px[1] / ppp];
-			let insets = self.platform.insets(window_px, ppp);
 			let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
-			(size, insets, raw_input, gfx.egui_ctx.clone())
+			let scale = gfx.window.scale_factor() as f32;
+			let logical_size = logical_size_from_screen_rect(raw_input.screen_rect, window_px, scale);
+			let ppp = (window_px[0] / logical_size[0].max(1.0)).max(0.1);
+			let insets = self.platform.insets(window_px, ppp);
+			(logical_size, insets, raw_input, gfx.egui_ctx.clone())
 		};
 		let viewport = Viewport::new(logical_size, insets, touch_ui());
 		let mut out = SceneOut::default();
@@ -1065,6 +1092,7 @@ impl ApplicationHandler for App {
 		match Gfx::init(event_loop) {
 			Ok(gfx) => {
 				gfx.window.request_redraw();
+				self.background = None;
 				self.gfx = Some(gfx);
 			}
 			Err(err) => {
@@ -1079,6 +1107,7 @@ impl ApplicationHandler for App {
 		// Android destroys the native surface while paused; drop the window/surface and
 		// recreate them on the next resumed event while keeping all game state in memory.
 		self.gfx = None;
+		self.background = None;
 		self.save_name_if_dirty();
 	}
 
@@ -1951,6 +1980,19 @@ mod tests {
 		assert_eq!(scaled_size(1280, 760, 1.0), [1280, 760]);
 		assert_eq!(scaled_size(1, 1, 0.5), [1, 1]);
 		assert_eq!(scaled_size(393, 807, 0.65), [255, 525]);
+	}
+
+	#[test]
+	fn logical_size_uses_egui_screen_rect_before_context_ppp_updates() {
+		let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(349.09, 807.27));
+		assert_eq!(
+			logical_size_from_screen_rect(Some(rect), [960.0, 2220.0], 2.75),
+			[349.09, 807.27],
+		);
+		assert_eq!(
+			logical_size_from_screen_rect(None, [960.0, 2220.0], 2.0),
+			[480.0, 1110.0],
+		);
 	}
 }
 
