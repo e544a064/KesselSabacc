@@ -381,6 +381,17 @@ fn adaptive_icon_xml() -> String {
 	"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<adaptive-icon xmlns:android=\"http://schemas.android.com/apk/res/android\">\n\t<background android:drawable=\"@drawable/ic_launcher_background\" />\n\t<foreground android:drawable=\"@drawable/ic_launcher_foreground\" />\n\t<monochrome android:drawable=\"@drawable/ic_launcher_monochrome\" />\n</adaptive-icon>\n".to_string()
 }
 
+fn icon_bytes_match(path: &Path, existing: &[u8], expected: &[u8]) -> bool {
+	if path.extension().and_then(|extension| extension.to_str()) == Some("xml") {
+		let normalize = |bytes: &[u8]| -> Vec<u8> {
+			bytes.iter().copied().filter(|byte| *byte != b'\r').collect()
+		};
+		normalize(existing) == normalize(expected)
+	} else {
+		existing == expected
+	}
+}
+
 pub fn generate_icons(root: &Path, check: bool) -> Result<usize> {
 	let mut files: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
 	let desktop = root.join("assets").join("icons").join("desktop");
@@ -433,9 +444,9 @@ pub fn generate_icons(root: &Path, check: bool) -> Result<usize> {
 	let mut mismatches = Vec::new();
 	for (path, bytes) in &files {
 		if check {
-			let existing = fs::read(path).ok();
-			if existing.as_deref() != Some(bytes.as_slice()) {
-				mismatches.push(path.clone());
+			match fs::read(path) {
+				Ok(existing) if icon_bytes_match(path, &existing, bytes) => {}
+				_ => mismatches.push(path.clone()),
 			}
 		} else {
 			if let Some(parent) = path.parent() {
@@ -485,6 +496,17 @@ mod tests {
 		assert_eq!(pixel(&pixmap, center, center), [0, 0, 0, 255]);
 		assert_eq!(pixel(&pixmap, center, center - 52), sand);
 		assert_eq!(pixel(&pixmap, center + 60, center), sand);
+	}
+
+	#[test]
+	fn xml_icon_check_ignores_crlf_line_endings_but_binary_stays_exact() {
+		let lf = b"<vector>\n\t<path />\n</vector>\n";
+		let crlf = b"<vector>\r\n\t<path />\r\n</vector>\r\n";
+		let xml_path = Path::new("ic_launcher_foreground.xml");
+		assert!(icon_bytes_match(xml_path, crlf, lf));
+		assert!(!icon_bytes_match(xml_path, b"<vector>\r\n</vector>\r\n", lf));
+		let png_path = Path::new("ic_launcher.png");
+		assert!(!icon_bytes_match(png_path, b"a\r\nb", b"a\nb"));
 	}
 
 	#[test]

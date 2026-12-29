@@ -41,5 +41,5 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 jni = "0.21"
 winit = { workspace = true, features = ["android-native-activity"] }
 
-[target.'cfg(windows)'.build-dependencies]
+[build-dependencies]
 winresource = "0.1"
