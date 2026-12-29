@@ -155,9 +155,11 @@ card glyph:
 ## Releases
 
 `.github/workflows/release.yml` builds and publishes packages when a version tag matching
-`vX.Y.Z` is pushed; the tag version must match `kessel-app`'s Cargo version. It can also be
-run manually from **Actions -> Release -> Run workflow** with an existing tag and an
-optional dry run that uploads workflow artifacts without creating a GitHub Release.
+`vX.Y.Z` is pushed. The tag is the single version source for archive names, macOS bundle
+metadata, Windows version fields, and Android `versionName`; Android `versionCode` comes
+from the workflow run number. No Cargo or Android version bump is needed to cut a release.
+It can also be run manually from **Actions -> Release -> Run workflow** with an existing tag
+and an optional dry run that uploads workflow artifacts without creating a GitHub Release.
 
 Each platform archive contains the app plus `LICENSE`, `THIRD_PARTY_NOTICES.md`,
 `README.md` and `RULES.md`:
