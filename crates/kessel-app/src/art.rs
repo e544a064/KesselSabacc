@@ -43,8 +43,8 @@ pub(crate) enum CardStyle {
 const CARD_PAPER: Color = Color::rgb(0.855, 0.859, 0.827);
 const CARD_SAND: Color = Color::rgb(0.792, 0.600, 0.329);
 const CARD_BLOOD: Color = Color::rgb(0.596, 0.310, 0.235);
-const CARD_BACK_SAND: Color = Color::rgb(0.867, 0.616, 0.263);
-const CARD_BACK_BLOOD: Color = Color::rgb(0.576, 0.267, 0.200);
+pub(crate) const CARD_BACK_SAND: Color = Color::rgb(0.867, 0.616, 0.263);
+pub(crate) const CARD_BACK_BLOOD: Color = Color::rgb(0.576, 0.267, 0.200);
 const CARD_BACK_INK: Color = Color::rgb(0.129, 0.075, 0.063);
 
 pub fn c32(color: Color) -> Color32 {
@@ -758,6 +758,13 @@ fn draw_card_symbol(
 	}
 }
 
+fn card_back_color(family: Option<Family>) -> Color {
+	match family {
+		Some(Family::Blood) => CARD_BACK_BLOOD,
+		_ => CARD_BACK_SAND,
+	}
+}
+
 fn draw_card_back(
 	out: &mut Vec<Shape>,
 	center: [f32; 2],
@@ -769,22 +776,25 @@ fn draw_card_back(
 	family: Option<Family>,
 	alpha: f32,
 ) {
-	let back = match family {
-		Some(Family::Blood) => CARD_BACK_BLOOD,
-		_ => CARD_BACK_SAND,
-	};
-	draw_card_back_with_accent(out, center, w, h, half, radius, top_x, back, alpha);
+	let back = card_back_color(family);
+	draw_card_back_with_colors(out, center, w, h, half, radius, top_x, back, CARD_BACK_INK, alpha);
 }
 
-/// Empty-pile placeholder: the normal card back with a white accent instead of a family color.
-pub fn draw_placeholder_card_back(out: &mut Vec<Shape>, center: [f32; 2], size: [f32; 2], alpha: f32) {
+/// Empty-pile placeholder: ink field with the family color as border and linework.
+pub fn draw_placeholder_card_back(
+	out: &mut Vec<Shape>,
+	center: [f32; 2],
+	size: [f32; 2],
+	family: Family,
+	alpha: f32,
+) {
 	if alpha <= 0.01 {
 		return;
 	}
 	let geometry = card_geometry(size);
 	let w = geometry.half[0] * 2.0;
 	let h = geometry.half[1] * 2.0;
-	draw_card_back_with_accent(
+	draw_card_back_with_colors(
 		out,
 		center,
 		w,
@@ -792,12 +802,13 @@ pub fn draw_placeholder_card_back(out: &mut Vec<Shape>, center: [f32; 2], size: 
 		geometry.half,
 		geometry.radius,
 		geometry.top_x,
-		WHITE,
+		CARD_BACK_INK,
+		card_back_color(Some(family)),
 		alpha,
 	);
 }
 
-fn draw_card_back_with_accent(
+fn draw_card_back_with_colors(
 	out: &mut Vec<Shape>,
 	center: [f32; 2],
 	w: f32,
@@ -805,17 +816,18 @@ fn draw_card_back_with_accent(
 	half: [f32; 2],
 	radius: f32,
 	top_x: f32,
-	accent_base: Color,
+	field_base: Color,
+	line_base: Color,
 	alpha: f32,
 ) {
-	let accent = accent_base.with_alpha(alpha);
-	let ink = CARD_BACK_INK.with_alpha(alpha);
-	push_rounded_hex(out, center, half, radius, top_x, ink);
+	let field = field_base.with_alpha(alpha);
+	let line = line_base.with_alpha(alpha);
+	push_rounded_hex(out, center, half, radius, top_x, line);
 	let margin = half[1] * 0.0395;
 	let inner_half = [(half[0] - margin).max(1.0), (half[1] - margin).max(1.0)];
 	let inner_radius = (radius - margin).max(half[1] * 0.02);
-	push_rounded_hex(out, center, inner_half, inner_radius, top_x, accent);
-	out.push(Shape::rect(center, [inner_half[0] * 2.0, h * 0.0432], 0.0, ink));
+	push_rounded_hex(out, center, inner_half, inner_radius, top_x, field);
+	out.push(Shape::rect(center, [inner_half[0] * 2.0, h * 0.0432], 0.0, line));
 	let inner_x = w * 0.1724;
 	let outer_x = w * 0.2608;
 	let inner_y = h * 0.326;
@@ -827,7 +839,7 @@ fn draw_card_back_with_accent(
 			[center[0] + direction * outer_x, center[1] + outer_y],
 			[center[0] + direction * inner_x, center[1] + inner_y],
 		];
-		out.push(Shape::polygon(&bar, 0.0, ink));
+		out.push(Shape::polygon(&bar, 0.0, line));
 	}
 	let slot_w = w * 0.0603;
 	let slot_h = h * 0.262;
@@ -835,13 +847,13 @@ fn draw_card_back_with_accent(
 		[center[0], center[1] - half[1] + slot_h * 0.5],
 		[slot_w, slot_h],
 		0.0,
-		ink,
+		line,
 	));
 	out.push(Shape::rect(
 		[center[0], center[1] + half[1] - slot_h * 0.5],
 		[slot_w, slot_h],
 		0.0,
-		ink,
+		line,
 	));
 }
 
@@ -960,4 +972,35 @@ pub fn draw_token_badge_dimmed(
 		color: c32(accent.with_alpha(alpha)),
 		align: Align2::CENTER_CENTER,
 	});
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn shape_color(shape: &Shape) -> Color {
+		match shape {
+			Shape::RoundRect { color, .. }
+			| Shape::Ellipse { color, .. }
+			| Shape::Segment { color, .. }
+			| Shape::Polygon { color, .. }
+			| Shape::CircleCap { color, .. } => *color,
+		}
+	}
+
+	fn assert_placeholder_colors(family: Family, line: Color) {
+		let mut shapes = Vec::new();
+		draw_placeholder_card_back(&mut shapes, [50.0, 60.0], [40.0, 58.5], family, 1.0);
+		assert_eq!(shapes.len(), 7);
+		let colors: Vec<Color> = shapes.iter().map(shape_color).collect();
+		assert_eq!(colors[0], line);
+		assert_eq!(colors[1], CARD_BACK_INK);
+		assert!(colors[2..].iter().all(|color| *color == line));
+	}
+
+	#[test]
+	fn placeholder_card_back_uses_ink_field_and_family_linework() {
+		assert_placeholder_colors(Family::Sand, CARD_BACK_SAND);
+		assert_placeholder_colors(Family::Blood, CARD_BACK_BLOOD);
+	}
 }

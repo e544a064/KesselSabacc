@@ -1033,7 +1033,7 @@ impl TableScreen {
 						);
 					} else {
 						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
-						draw_placeholder_card_back(shapes, center, size, 1.0);
+						draw_placeholder_card_back(shapes, center, size, family, 1.0);
 					}
 					texts.push(SceneText::new([
 						base_center[0],
@@ -1075,7 +1075,7 @@ impl TableScreen {
 						);
 					} else {
 						outline::draw_card(shapes, center, size, legal, pulse, layout.s);
-						draw_placeholder_card_back(shapes, center, size, 1.0);
+						draw_placeholder_card_back(shapes, center, size, family, 1.0);
 					}
 					texts.push(SceneText::new([
 						base_center[0],
@@ -4495,16 +4495,16 @@ mod tests {
 		}
 	}
 
-	fn white_shapes(out: &SceneOut) -> usize {
+	fn color_shapes(out: &SceneOut, color: Color) -> usize {
 		out
 		. shapes
 		. iter()
-		. filter(|shape| shape_color(shape) == WHITE)
+		. filter(|shape| shape_color(shape) == color)
 		. count()
 	}
 
 	#[test]
-	fn white_card_back_placeholder_only_renders_for_empty_piles() {
+	fn family_card_back_placeholder_only_renders_for_empty_piles() {
 		let (mut view, seats) = banner_fixture();
 		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
 		let screen = TableScreen::new(session);
@@ -4519,7 +4519,8 @@ mod tests {
 		let layout = Layout::new(&view, viewport);
 		let mut out = SceneOut::default();
 		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
-		assert_eq!(white_shapes(&out), 0);
+		let full_sand = color_shapes(&out, CARD_BACK_SAND);
+		let full_blood = color_shapes(&out, CARD_BACK_BLOOD);
 		assert!(out.texts.iter().all(|text| text.text != "EMPTY"));
 
 		view.piles.sand.draw_count = 0;
@@ -4531,7 +4532,8 @@ mod tests {
 		let layout = Layout::new(&view, viewport);
 		let mut out = SceneOut::default();
 		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
-		assert_eq!(white_shapes(&out), 4);
+		assert_eq!(color_shapes(&out, CARD_BACK_SAND) - full_sand, 11);
+		assert_eq!(color_shapes(&out, CARD_BACK_BLOOD) - full_blood, 11);
 		assert!(out.texts.iter().all(|text| text.text != "EMPTY"));
 	}
 }

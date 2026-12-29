@@ -234,13 +234,13 @@ Covered automatically:
   draft, a client drop and reconnect to the same seat, round summaries reaching the client;
   lobby approval/decline; table-full and late-join rejection; the ignored tests exercise
   the public n0 relay + invite `kessel2:` path end to end.
-- **kessel-app (20 tests):** data-directory precedence and portable mode, prefs
+- **kessel-app (21 tests):** data-directory precedence and portable mode, prefs
   parsing/backward compatibility, action banner wording, animation deadlines, presentation
   pacing, safe-area/modal fitting math, landscape and portrait layout invariants,
   back-button overlay/leave-confirm ordering, discard-flight previous-top/empty-pile
-  holding, white card-back placeholder rendering only for empty piles, portrait chip-flight
-  tile-centre geometry, scaled render-target sizing, and first-frame logical-size handling
-  across Android surface recreation.
+  holding, ink-field family-colored card-back placeholder rendering only for empty piles,
+  portrait chip-flight tile-centre geometry, scaled render-target sizing, and first-frame
+  logical-size handling across Android surface recreation.
 - **xtask (14 tests):** style-gate fixture coverage plus Sylop icon geometry, edge-tip
   placement and legacy-mask checks.
 
