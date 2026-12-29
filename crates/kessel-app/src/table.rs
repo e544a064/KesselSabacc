@@ -17,6 +17,7 @@ use kessel_core::PileKind;
 use kessel_core::PileSource;
 use kessel_core::PlayerId;
 use kessel_core::PlayerView;
+use kessel_core::PublicPlayer;
 use kessel_core::RoundSummary;
 use kessel_core::ShiftToken;
 use kessel_core::TokenPlayEvent;
@@ -233,6 +234,20 @@ enum TokenSlot {
 	Hidden,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TokenTipTarget {
+	seat: PlayerId,
+	token: ShiftToken,
+}
+
+#[derive(Clone, Copy)]
+struct TokenHit {
+	seat: PlayerId,
+	token: ShiftToken,
+	center: [f32; 2],
+	half: [f32; 2],
+}
+
 struct OpponentDiscardWatch {
 	seat: PlayerId,
 	family: Family,
@@ -345,6 +360,7 @@ pub struct TableScreen {
 	pub leave_requested: bool,
 	leave_confirm: bool,
 	token_panel: bool,
+	pinned_token_tip: Option<TokenTipTarget>,
 	show_rules: bool,
 	pick_selection: Vec<ShiftToken>,
 	last_token_clicked: Option<ShiftToken>,
@@ -377,6 +393,7 @@ impl TableScreen {
 			leave_requested: false,
 			leave_confirm: false,
 			token_panel: false,
+			pinned_token_tip: None,
 			show_rules: false,
 			pick_selection: Vec::new(),
 			last_token_clicked: None,
@@ -659,6 +676,15 @@ impl TableScreen {
 		if self.leave_confirm {
 			self.leave_confirm_window(ctx, viewport);
 		}
+		let overlays_blocking = (
+			modal_open || self.token_panel || self.show_rules || self.leave_confirm
+		);
+		if overlays_blocking {
+			self.pinned_token_tip = None;
+		} else {
+			self.handle_token_tap(ctx, &layout, &view);
+			self.token_tooltip_callout(ctx, &layout, &view);
+		}
 		if connected && !overlays_open {
 			self.pile_hover_callout(ctx, &layout, &view);
 			if discard_active {
@@ -822,15 +848,7 @@ impl TableScreen {
 				name_color,
 				Align2::CENTER_CENTER,
 			));
-			let mut token_slots = [TokenSlot::Empty; 3];
-			for (index, token) in player.played_tokens.iter().take(3).enumerate() {
-				token_slots[index] = TokenSlot::Used(*token);
-			}
-			let played_count = player.played_tokens.len().min(3);
-			let hidden = usize::from(player.tokens_left).min(3usize.saturating_sub(played_count));
-			for index in played_count..(played_count + hidden) {
-				token_slots[index] = TokenSlot::Hidden;
-			}
+			let token_slots = opponent_token_slots(player);
 			let chip_animating = self.chip_flights.iter().any(|flight| flight.seat == slot.player);
 			let (shown_chips, shown_pot) = animated_chip_counts(
 				player.chips,
@@ -1137,20 +1155,7 @@ impl TableScreen {
 				chip_animating,
 			);
 			draw_chip_column(shapes, texts, layout, my_metrics, shown_chips, shown_pot);
-			let mut my_token_slots = [TokenSlot::Empty; 3];
-			let mut slot_index = 0usize;
-			for token in &view.your_tokens {
-				if slot_index < 3 {
-					my_token_slots[slot_index] = TokenSlot::Active(*token);
-					slot_index += 1;
-				}
-			}
-			for token in &me.played_tokens {
-				if slot_index < 3 {
-					my_token_slots[slot_index] = TokenSlot::Used(*token);
-					slot_index += 1;
-				}
-			}
+			let my_token_slots = own_token_slots(view);
 			draw_token_column(shapes, texts, layout, my_metrics, my_token_slots);
 			let mut my_tags: Vec<String> = Vec::new();
 			if me.in_stand {
@@ -1304,20 +1309,7 @@ impl TableScreen {
 		if layout.portrait {
 			let my_seat = usize::from(view.you);
 			let me = &view.players[my_seat];
-			let mut my_token_slots = [TokenSlot::Empty; 3];
-			let mut slot_index = 0usize;
-			for token in &view.your_tokens {
-				if slot_index < 3 {
-					my_token_slots[slot_index] = TokenSlot::Active(*token);
-					slot_index += 1;
-				}
-			}
-			for token in &me.played_tokens {
-				if slot_index < 3 {
-					my_token_slots[slot_index] = TokenSlot::Used(*token);
-					slot_index += 1;
-				}
-			}
+			let my_token_slots = own_token_slots(view);
 			let chip_animating = self.chip_flights.iter().any(|flight| flight.seat == view.you);
 			let (shown_chips, shown_pot) = animated_chip_counts(
 				me.chips,
@@ -1865,6 +1857,88 @@ impl TableScreen {
 			old_card: hand[family.index()],
 			drawn_card: drawn,
 			sent: now,
+		});
+	}
+
+	fn handle_token_tap(&mut self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		if !layout.touch {
+			return;
+		}
+		let Some(pos) = click_pointer(ctx) else {
+			return;
+		};
+		let tapped = if ctx.egui_wants_pointer_input() {
+			None
+		} else {
+			token_hit_at(layout, view, pos).map(|hit| TokenTipTarget {
+				seat: hit.seat,
+				token: hit.token,
+			})
+		};
+		self.pinned_token_tip = toggled_token_tip(self.pinned_token_tip, tapped);
+	}
+
+	fn token_tooltip_callout(&self, ctx: &Context, layout: &Layout, view: &PlayerView) {
+		let hovered = if layout.touch {
+			None
+		} else {
+			ctx
+			. input(|input| input.pointer.hover_pos())
+			. filter(|_| !ctx.egui_wants_pointer_input())
+			. and_then(|pos| token_hit_at(layout, view, [pos.x, pos.y]))
+		};
+		let hit = match hovered {
+			Some(hit) => Some(hit),
+			None => self.pinned_token_tip.and_then(|target| {
+				visible_token_hits(layout, view)
+				. into_iter()
+				. find(|hit| hit.seat == target.seat && hit.token == target.token)
+			}),
+		};
+		let Some(hit) = hit else {
+			return;
+		};
+		let max_width = (layout.w - 16.0).clamp(160.0, 260.0);
+		let half_width = max_width * 0.5 + 8.0;
+		let anchor_x = if layout.w > max_width + 16.0 {
+			hit.center[0].clamp(half_width, layout.w - half_width)
+		} else {
+			layout.w * 0.5
+		};
+		let below = hit.center[1] < layout.h * 0.5;
+		let anchor_y = if below {
+			hit.center[1] + hit.half[1] + 10.0
+		} else {
+			hit.center[1] - hit.half[1] - 10.0
+		};
+		let pivot = if below { Align2::CENTER_TOP } else { Align2::CENTER_BOTTOM };
+		let font = layout.font(13.0).max(if layout.touch { 12.0 } else { 10.5 });
+		let small = layout.font(11.0).max(if layout.touch { 11.0 } else { 9.5 });
+		egui::Area::new(egui::Id::unique("token_hover_tip"))
+		. order(egui::Order::Tooltip)
+		. fixed_pos(egui::pos2(anchor_x, anchor_y))
+		. pivot(pivot)
+		. interactable(false)
+		. show(ctx, |ui| {
+			ui.set_max_width(max_width);
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(22, 26, 40, 245))
+			. stroke(egui::Stroke::new(1.0, c32(GOLD.with_alpha(0.75))))
+			. corner_radius(egui::CornerRadius::same(9))
+			. inner_margin(egui::Margin::symmetric(12, 8))
+			. show(ui, |ui| {
+				ui.label(
+					RichText::new(format!("{} ({})", hit.token.name(), hit.token.kind().name()))
+					. size(font)
+					. strong()
+					. color(c32(GOLD)),
+				);
+				ui.add_space(2.0);
+				ui.add(
+					egui::Label::new(RichText::new(hit.token.description()).size(small).color(c32(CREAM)))
+					. wrap(),
+				);
+			});
 		});
 	}
 
@@ -3402,6 +3476,123 @@ fn draw_compact_chip_tiles(
 	}
 }
 
+fn own_token_slots(view: &PlayerView) -> [TokenSlot; 3] {
+	let mut slots = [TokenSlot::Empty; 3];
+	let mut index = 0usize;
+	let me = &view.players[usize::from(view.you)];
+	for token in &view.your_tokens {
+		if index < 3 {
+			slots[index] = TokenSlot::Active(*token);
+			index += 1;
+		}
+	}
+	for token in &me.played_tokens {
+		if index < 3 {
+			slots[index] = TokenSlot::Used(*token);
+			index += 1;
+		}
+	}
+	slots
+}
+
+fn opponent_token_slots(player: &PublicPlayer) -> [TokenSlot; 3] {
+	let mut slots = [TokenSlot::Empty; 3];
+	for (index, token) in player.played_tokens.iter().take(3).enumerate() {
+		slots[index] = TokenSlot::Used(*token);
+	}
+	let played_count = player.played_tokens.len().min(3);
+	let hidden = usize::from(player.tokens_left).min(3usize.saturating_sub(played_count));
+	for index in played_count..(played_count + hidden) {
+		slots[index] = TokenSlot::Hidden;
+	}
+	slots
+}
+
+fn visible_token_hits(layout: &Layout, view: &PlayerView) -> Vec<TokenHit> {
+	let mut hits = Vec::new();
+	for seat in std::iter::once(view.you).chain(layout.opponents.iter().map(|slot| slot.player)) {
+		let slots = if seat == view.you {
+			own_token_slots(view)
+		} else {
+			opponent_token_slots(&view.players[usize::from(seat)])
+		};
+		if layout.portrait {
+			let (row_center, spacing, radius_base): ([f32; 2], f32, f32) = if seat == view.you {
+				(layout.own_tokens_center, 27.0, 11.5)
+			} else {
+				let Some(slot) = layout.opponents.iter().find(|slot| slot.player == seat) else {
+					continue;
+				};
+				([slot.center[0], slot.center[1] + 46.0], 26.0, 10.5)
+			};
+			let half_base = (spacing * 0.5).max(radius_base + 2.5);
+			for (index, slot) in slots.iter().enumerate() {
+				let token = match slot {
+					TokenSlot::Active(token) | TokenSlot::Used(token) => *token,
+					_ => continue,
+				};
+				let base = [
+					row_center[0] + (index as f32 - 1.0) * spacing,
+					row_center[1],
+				];
+				hits.push(TokenHit {
+					seat,
+					token,
+					center: layout.map(base),
+					half: [layout.sc(half_base), layout.sc(half_base)],
+				});
+			}
+		} else {
+			let Some(metrics) = PanelMetrics::from_seat(layout, seat) else {
+				continue;
+			};
+			let size = metrics.token_slot_size();
+			for (index, slot) in slots.iter().enumerate() {
+				let token = match slot {
+					TokenSlot::Active(token) | TokenSlot::Used(token) => *token,
+					_ => continue,
+				};
+				hits.push(TokenHit {
+					seat,
+					token,
+					center: layout.map(metrics.token_slot_center(index)),
+					half: [
+						layout.sc(size[0] * 0.5 + 3.0),
+						layout.sc(size[1] * 0.5 + 3.0),
+					],
+				});
+			}
+		}
+	}
+	hits
+}
+
+fn token_hit_at(layout: &Layout, view: &PlayerView, pos: [f32; 2]) -> Option<TokenHit> {
+	let mut best: Option<(f32, TokenHit)> = None;
+	for hit in visible_token_hits(layout, view) {
+		let dx = pos[0] - hit.center[0];
+		let dy = pos[1] - hit.center[1];
+		if dx.abs() <= hit.half[0] && dy.abs() <= hit.half[1] {
+			let distance = dx * dx + dy * dy;
+			if best.map(|(best_distance, _)| distance < best_distance).unwrap_or(true) {
+				best = Some((distance, hit));
+			}
+		}
+	}
+	best.map(|(_, hit)| hit)
+}
+
+fn toggled_token_tip(
+	current: Option<TokenTipTarget>,
+	tapped: Option<TokenTipTarget>,
+) -> Option<TokenTipTarget> {
+	match (current, tapped) {
+		(_, None) => None,
+		(Some(current), Some(tapped)) if current == tapped => None,
+		(_, Some(tapped)) => Some(tapped),
+	}
+}
+
 fn draw_compact_token_row(
 	shapes: &mut Vec<Shape>,
 	texts: &mut Vec<SceneText>,
@@ -4630,5 +4821,69 @@ mod tests {
 		]);
 		assert!((firsts[0].pos[0] - opponent_pos[0]).abs() < 0.01);
 		assert!((firsts[0].pos[1] - opponent_pos[1]).abs() < 0.01);
+	}
+
+	#[test]
+	fn visible_token_hits_match_layout_and_exclude_hidden_tokens() {
+		let (mut view, _) = banner_fixture();
+		let me = usize::from(view.you);
+		view.your_tokens = vec![ShiftToken::Refund, ShiftToken::Markdown];
+		view.players[me].played_tokens = vec![ShiftToken::Embargo];
+		view.players[1].played_tokens = vec![ShiftToken::MajorFraud];
+		view.players[1].tokens_left = 2;
+
+		let desktop = Viewport::new([1280.0, 760.0], ui::Insets::default(), false);
+		let layout = Layout::new(&view, desktop);
+		let hits = visible_token_hits(&layout, &view);
+		assert_eq!(hits.len(), 4);
+		let own: Vec<ShiftToken> = (
+			hits
+			. iter()
+			. filter(|hit| hit.seat == view.you)
+			. map(|hit| hit.token)
+			. collect()
+		);
+		assert_eq!(own, vec![ShiftToken::Refund, ShiftToken::Markdown, ShiftToken::Embargo]);
+		let opponent: Vec<ShiftToken> = (
+			hits
+			. iter()
+			. filter(|hit| hit.seat == 1)
+			. map(|hit| hit.token)
+			. collect()
+		);
+		assert_eq!(opponent, vec![ShiftToken::MajorFraud]);
+		for hit in &hits {
+			let found = token_hit_at(&layout, &view, hit.center).expect("token hit");
+			assert_eq!(found.seat, hit.seat);
+			assert_eq!(found.token, hit.token);
+		}
+		let opponent_metrics = PanelMetrics::from_seat(&layout, 1).expect("opponent panel");
+		let hidden_desktop = layout.map(opponent_metrics.token_slot_center(1));
+		assert!(token_hit_at(&layout, &view, hidden_desktop).is_none());
+
+		let insets = ui::Insets { left: 20.0, top: 12.0, right: 24.0, bottom: 16.0 };
+		let portrait = Viewport::new([393.0, 807.0], insets, true);
+		let layout = Layout::new(&view, portrait);
+		let hits = visible_token_hits(&layout, &view);
+		assert_eq!(hits.len(), 4);
+		for hit in &hits {
+			let found = token_hit_at(&layout, &view, hit.center).expect("portrait token hit");
+			assert_eq!(found.seat, hit.seat);
+			assert_eq!(found.token, hit.token);
+		}
+		let slot = layout.opponents.iter().find(|slot| slot.player == 1).expect("opponent");
+		let hidden_portrait = layout.map([slot.center[0], slot.center[1] + 46.0]);
+		assert!(token_hit_at(&layout, &view, hidden_portrait).is_none());
+	}
+
+	#[test]
+	fn token_tip_tapping_toggles_switches_and_dismisses() {
+		let first = TokenTipTarget { seat: 0, token: ShiftToken::Refund };
+		let second = TokenTipTarget { seat: 1, token: ShiftToken::Markdown };
+		assert_eq!(toggled_token_tip(None, Some(first)), Some(first));
+		assert_eq!(toggled_token_tip(Some(first), Some(first)), None);
+		assert_eq!(toggled_token_tip(Some(first), Some(second)), Some(second));
+		assert_eq!(toggled_token_tip(Some(second), None), None);
+		assert_eq!(toggled_token_tip(None, None), None);
 	}
 }
