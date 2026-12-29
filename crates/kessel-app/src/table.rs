@@ -1867,14 +1867,12 @@ impl TableScreen {
 		let Some(pos) = click_pointer(ctx) else {
 			return;
 		};
-		let tapped = if ctx.egui_wants_pointer_input() {
-			None
-		} else {
-			token_hit_at(layout, view, pos).map(|hit| TokenTipTarget {
-				seat: hit.seat,
-				token: hit.token,
-			})
-		};
+		// The portrait action area's egui layer covers the bottom HUD row where own
+		// tokens are drawn, so egui_wants_pointer_input() would reject valid token taps.
+		let tapped = token_hit_at(layout, view, pos).map(|hit| TokenTipTarget {
+			seat: hit.seat,
+			token: hit.token,
+		});
 		self.pinned_token_tip = toggled_token_tip(self.pinned_token_tip, tapped);
 	}
 
