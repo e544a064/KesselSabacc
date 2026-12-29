@@ -21,7 +21,6 @@ pub const MIN_STARTING_CHIPS: u8 = 4;
 pub const MAX_STARTING_CHIPS: u8 = 8;
 pub const TURNS_PER_ROUND: u8 = 3;
 pub const TOKENS_PER_PLAYER: usize = 3;
-pub const DEFAULT_BUY_IN_CREDITS: u32 = 100;
 
 /// Table settings chosen by the host before the game starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,8 +29,6 @@ pub struct GameConfig {
 	pub starting_chips: u8,
 	/// Variant: reveal immediately once every player has stood in a row, without drawing in between.
 	pub early_reveal_on_all_stand: bool,
-	/// Cosmetic buy-in per seat; the winner takes this pot of credits.
-	pub buy_in_credits: u32,
 }
 
 impl Default for GameConfig {
@@ -40,7 +37,6 @@ impl Default for GameConfig {
 			seats: 2,
 			starting_chips: 6,
 			early_reveal_on_all_stand: false,
-			buy_in_credits: DEFAULT_BUY_IN_CREDITS,
 		}
 	}
 }
@@ -55,10 +51,6 @@ impl GameConfig {
 			return Err(RuleError::InvalidConfig("starting chips must be between 4 and 8"));
 		}
 		Ok(())
-	}
-
-	pub fn credits_pot(&self) -> u32 {
-		self.buy_in_credits.saturating_mul(u32::from(self.seats))
 	}
 }
 
@@ -204,7 +196,6 @@ pub enum OutcomeReason {
 pub struct GameOutcome {
 	pub winners: Vec<PlayerId>,
 	pub reason: OutcomeReason,
-	pub credits_pot: u32,
 }
 
 /// Public record of the latest shift token played, used to animate reveals and effects.
@@ -1074,7 +1065,6 @@ impl GameState {
 			self.outcome = Some(GameOutcome {
 				winners: remaining,
 				reason: OutcomeReason::LastWithChips,
-				credits_pot: self.config.credits_pot(),
 			});
 			self.phase = Phase::GameOver;
 			self.active = None;
@@ -1082,7 +1072,6 @@ impl GameState {
 			self.outcome = Some(GameOutcome {
 				winners: round_winners,
 				reason: OutcomeReason::AllEliminated,
-				credits_pot: self.config.credits_pot(),
 			});
 			self.phase = Phase::GameOver;
 			self.active = None;

@@ -37,7 +37,6 @@ pub struct HostSettings {
 	pub seats: u8,
 	pub starting_chips: u8,
 	pub early_reveal_on_all_stand: bool,
-	pub buy_in_credits: u32,
 	/// Artificial pause before each bot action so humans can follow the table.
 	pub bot_delay_ms: u64,
 }
@@ -48,7 +47,6 @@ impl HostSettings {
 			seats,
 			starting_chips: 6,
 			early_reveal_on_all_stand: false,
-			buy_in_credits: 100,
 			bot_delay_ms: 650,
 		}
 	}
@@ -328,7 +326,6 @@ impl HostState {
 			seats: settings.seats,
 			starting_chips: settings.starting_chips,
 			early_reveal_on_all_stand: settings.early_reveal_on_all_stand,
-			buy_in_credits: settings.buy_in_credits,
 		};
 		HostState {
 			seats,

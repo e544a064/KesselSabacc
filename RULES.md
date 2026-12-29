@@ -15,8 +15,6 @@ implementation; this file explains it for players and reviewers.
 - 16 Shift Tokens. Before round 1 every player secretly drafts **3 different tokens**.
   Different players may draft the same token types. A token is **single use for the whole
   game** (it is spent when played, not refreshed between rounds).
-- Buying in with credits is cosmetic: the pot shown at the table is `buy_in * seats`
-  (buy-in 100 credits by default) and goes to the game winner.
 
 ## Hand ranking
 
@@ -169,8 +167,7 @@ Details:
 
 ## Game end
 
-- If exactly one player still has chips after the reveal: that player wins the game and the
-  credits pot.
+- If exactly one player still has chips after the reveal: that player wins the game.
 - If no player has chips after the reveal: the round's winner(s) win the game.
 - Otherwise the host continues to the next round. Eliminated seats are skipped in turn
   order and rotation, are not dealt cards, cannot be targeted and get no more turns. The

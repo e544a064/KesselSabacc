@@ -49,7 +49,6 @@ use crate::table::TableScreen;
 use crate::ui;
 use crate::ui::Viewport;
 
-const BUY_IN_CREDITS: u32 = 100;
 const SOLO_BOT_DELAY_MS: u64 = 600;
 const HOST_BOT_DELAY_MS: u64 = 700;
 const ANDROID_MIN_RENDER_SCALE: f32 = 0.5;
@@ -453,7 +452,6 @@ impl App {
 			seats: setup.seats,
 			starting_chips: setup.chips,
 			early_reveal_on_all_stand: setup.early_reveal,
-			buy_in_credits: BUY_IN_CREDITS,
 			bot_delay_ms: HOST_BOT_DELAY_MS,
 		};
 		let handle = spawn_host(
@@ -471,7 +469,6 @@ impl App {
 			seats: setup.seats,
 			starting_chips: setup.chips,
 			early_reveal_on_all_stand: setup.early_reveal,
-			buy_in_credits: BUY_IN_CREDITS,
 		};
 		match TableSession::solo(config, seed_from_clock(), SOLO_BOT_DELAY_MS) {
 			Some(session) => self.screen = Screen::Table(TableScreen::new(session)),
@@ -1474,7 +1471,11 @@ fn setup_screen(
 						if !compact {
 							ui.label(RichText::new("Variant: if all players choose Stand through one full turn cycle with no draw in between, the round reveals immediately. Forced Stands count.").size(small).color(c32(TEXT_DIM)));
 							ui.add_space(6.0);
-							ui.label(RichText::new(format!("Buy-in: {} credits per seat, paid to the game winner (cosmetic). 16 shift tokens, pick 3, single use.", BUY_IN_CREDITS)).size(small).color(c32(TEXT_DIM)));
+							ui.label(
+								RichText::new("16 shift tokens, pick 3, single use.")
+								. size(small)
+								. color(c32(TEXT_DIM)),
+							);
 						}
 						ui.add_space(if compact { 6.0 } else { 12.0 });
 						let height = viewport.touch_height(

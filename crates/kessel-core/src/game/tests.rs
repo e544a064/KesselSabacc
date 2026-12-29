@@ -1159,7 +1159,6 @@ fn last_player_with_chips_wins_the_game() {
 	let outcome = state.outcome.clone().expect("outcome");
 	assert_eq!(outcome.winners, vec![0]);
 	assert_eq!(outcome.reason, OutcomeReason::LastWithChips);
-	assert_eq!(outcome.credits_pot, 200);
 	assert!(state.players[1].eliminated);
 	assert_eq!(state.legal_actions(0), Vec::new());
 	assert_eq!(state.apply(0, Action::Continue), Err(RuleError::WrongPhase("the game is over")));

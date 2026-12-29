@@ -512,7 +512,6 @@ mod tests {
 						seats,
 						starting_chips: chips,
 						early_reveal_on_all_stand: variant,
-						buy_in_credits: 100,
 					};
 					let state = GameState::new(config, seed * 31 + u64::from(seats)).expect("config");
 					let final_state = run_bot_game(state);

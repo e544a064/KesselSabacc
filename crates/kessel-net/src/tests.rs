@@ -183,7 +183,6 @@ async fn host_and_client_play_a_full_game_with_reconnect_and_redacted_views() {
 		seats: 3,
 		starting_chips: 6,
 		early_reveal_on_all_stand: false,
-		buy_in_credits: 100,
 		bot_delay_ms: 0,
 	};
 	let host_endpoint = offline_endpoint(SecretKey::generate()).await;
@@ -409,7 +408,6 @@ async fn host_can_decline_a_join_request_and_bad_invites_are_rejected_locally() 
 			seats: 2,
 			starting_chips: 6,
 			early_reveal_on_all_stand: false,
-			buy_in_credits: 100,
 			bot_delay_ms: 0,
 		}
 	);
@@ -481,7 +479,6 @@ async fn online_invite_join_works_over_n0_discovery() {
 			seats: 2,
 			starting_chips: 6,
 			early_reveal_on_all_stand: false,
-			buy_in_credits: 100,
 			bot_delay_ms: 0,
 		}
 	);
@@ -554,7 +551,6 @@ async fn rejoining_a_running_game_with_a_new_identity_is_rejected() {
 			seats: 2,
 			starting_chips: 6,
 			early_reveal_on_all_stand: false,
-			buy_in_credits: 100,
 			bot_delay_ms: 0,
 		}
 	);

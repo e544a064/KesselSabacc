@@ -1897,7 +1897,6 @@ impl TableScreen {
 			let width = (layout.viewport.content_size()[0] - 20.0).max(200.0);
 			let button_font = layout.font(13.0).max(if layout.touch { 11.5 } else { 10.0 });
 			let button_height = layout.viewport.button_height(button_font);
-			let pot_font = (font * 0.82).max(if layout.touch { 11.0 } else { 10.0 });
 			egui::Area::new(egui::Id::unique("table_top"))
 			. order(egui::Order::Middle)
 			. anchor(Align2::CENTER_TOP, [offset_x, insets.top + 6.0])
@@ -1906,14 +1905,6 @@ impl TableScreen {
 				ui.horizontal_wrapped(|ui| {
 					ui.add(
 						egui::Label::new(RichText::new(&phase_text).size(font).strong().color(c32(GOLD)))
-						. wrap_mode(egui::TextWrapMode::Extend),
-					);
-					ui.add(
-						egui::Label::new(
-							RichText::new(format!("Pot {} credits", view.config.credits_pot()))
-							. size(pot_font)
-							. color(c32(TEXT_DIM)),
-						)
 						. wrap_mode(egui::TextWrapMode::Extend),
 					);
 				});
@@ -1978,12 +1969,6 @@ impl TableScreen {
 			ui
 			. add(
 				egui::Label::new(RichText::new(phase_text).size(font).strong().color(c32(GOLD)))
-				. wrap_mode(egui::TextWrapMode::Extend),
-			);
-			let pot_font = (font * 0.8).max(if layout.touch { 11.0 } else { 10.0 });
-			let pot_text = format!("Pot {} credits", view.config.credits_pot());
-			ui.add(
-				egui::Label::new(RichText::new(pot_text).size(pot_font).color(c32(TEXT_DIM)))
 				. wrap_mode(egui::TextWrapMode::Extend),
 			);
 		});
@@ -2761,12 +2746,7 @@ impl TableScreen {
 							. collect()
 						);
 						let verb = if outcome.winners.len() == 1 { "wins" } else { "win" };
-						let text = format!(
-							"{} {} the game and the {} credit pot!",
-							names.join(" and "),
-							verb,
-							outcome.credits_pot,
-						);
+						let text = format!("{} {} the game!", names.join(" and "), verb);
 						ui.add_space(6.0);
 						ui
 						. add(
@@ -2955,7 +2935,7 @@ impl TableScreen {
 }
 
 const RULES_LINES: &[&str] = &[
-	"Goal: finish the round with the strongest two-card hand (one Sand, one Blood). The last player with chips wins the game and the credit pot.",
+	"Goal: finish the round with the strongest two-card hand (one Sand, one Blood). The last player with chips wins the game.",
 	"Pairs (Sabacc) beat non-pairs. Among pairs, lower is better: Pure Sabacc (two Sylops, 0/0) is best, then 1/1, 2/2 ... 6/6.",
 	"Non-pairs are ranked by the difference between their two cards; equal difference goes to the lower cards (1/3 beats 2/4). Equal hands tie and both winners get their investments back.",
 	"Each round every player takes 3 turns. On a turn: optionally play one shift token, then Draw or Stand.",
