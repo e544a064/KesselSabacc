@@ -43,6 +43,9 @@ const TOKEN_IMPACT_SECONDS: f32 = 0.38;
 const REVEAL_FLIP_SECONDS: f32 = 0.45;
 const DIE_POP_SECONDS: f32 = 0.2;
 const BANNER_FADE_SECONDS: f32 = 0.18;
+const FIRST_PILL_SIZE: [f32; 2] = [32.0, 14.0];
+const FIRST_PILL_FONT: f32 = 7.4;
+const FIRST_PILL_INSET: [f32; 2] = [22.0, 14.0];
 const BANNER_BASE_Y: f32 = 236.0;
 const PORTRAIT_HUD_HEIGHT_TOUCH: f32 = 42.0;
 const PORTRAIT_HUD_HEIGHT_DESKTOP: f32 = 34.0;
@@ -797,6 +800,7 @@ impl TableScreen {
 				slot.player + 1,
 			));
 			let seat_index = usize::from(slot.player);
+			let is_first = view.starting_player == slot.player;
 			let is_active = view.active == Some(slot.player);
 			let active = self.outlines.seat(seat_index);
 			let metrics = PanelMetrics::from_seat(layout, slot.player).expect("opponent panel");
@@ -979,6 +983,17 @@ impl TableScreen {
 				tag_color,
 				Align2::CENTER_CENTER,
 			));
+			if is_first {
+				draw_first_pill(
+					shapes,
+					texts,
+					layout,
+					[
+						metrics.left() + FIRST_PILL_INSET[0],
+						metrics.top() + FIRST_PILL_INSET[1],
+					],
+				);
+			}
 		}
 
 		// Center piles.
@@ -1159,6 +1174,17 @@ impl TableScreen {
 					Align2::CENTER_CENTER,
 				));
 			}
+			if view.starting_player == view.you {
+				draw_first_pill(
+					shapes,
+					texts,
+					layout,
+					[
+						my_metrics.left() + FIRST_PILL_INSET[0],
+						my_metrics.top() + FIRST_PILL_INSET[1],
+					],
+				);
+			}
 		}
 
 		// My hand: face up, larger. Drawn cards sit outside their family until discarded.
@@ -1338,13 +1364,23 @@ impl TableScreen {
 			} else {
 				(tags.join(" - "), GOLD)
 			};
+			let is_first = view.starting_player == view.you;
+			let label_x = if is_first { 243.0 } else { 227.0 };
 			texts.push(SceneText::new(
-				layout.map([227.0, layout.own_chips_center[1]]),
+				layout.map([label_x, layout.own_chips_center[1]]),
 				label,
 				layout.font(9.5),
 				color,
 				Align2::CENTER_CENTER,
 			));
+			if is_first {
+				draw_first_pill(
+					shapes,
+					texts,
+					layout,
+					[142.0, layout.own_chips_center[1]],
+				);
+			}
 		}
 
 		// Dice displayed over the centre during dice choices.
@@ -3954,6 +3990,24 @@ fn draw_roll_die(
 	draw_die(shapes, center, size, value, 1.0);
 }
 
+fn draw_first_pill(
+	shapes: &mut Vec<Shape>,
+	texts: &mut Vec<SceneText>,
+	layout: &Layout,
+	base_center: [f32; 2],
+) {
+	let center = layout.map(base_center);
+	let size = [layout.sc(FIRST_PILL_SIZE[0]), layout.sc(FIRST_PILL_SIZE[1])];
+	shapes.push(Shape::rect(center, size, size[1] * 0.5, GOLD));
+	texts.push(SceneText::new(
+		center,
+		"FIRST",
+		layout.font(FIRST_PILL_FONT),
+		INK,
+		Align2::CENTER_CENTER,
+	));
+}
+
 fn seat_label(view: &PlayerView, id: PlayerId) -> String {
 	if id == view.you {
 		"You".to_string()
@@ -4535,5 +4589,66 @@ mod tests {
 		assert_eq!(color_shapes(&out, CARD_BACK_SAND) - full_sand, 11);
 		assert_eq!(color_shapes(&out, CARD_BACK_BLOOD) - full_blood, 11);
 		assert!(out.texts.iter().all(|text| text.text != "EMPTY"));
+	}
+
+	#[test]
+	fn first_pill_marks_only_the_round_starting_player() {
+		let (mut view, seats) = banner_fixture();
+		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
+		let screen = TableScreen::new(session);
+		let now = Instant::now();
+		let desktop = Viewport::new([1280.0, 760.0], ui::Insets::default(), false);
+		view.starting_player = 1;
+		let layout = Layout::new(&view, desktop);
+		let mut out = SceneOut::default();
+		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
+		let firsts: Vec<&SceneText> = out.texts.iter().filter(|text| text.text == "FIRST").collect();
+		assert_eq!(firsts.len(), 1);
+		let slot = layout.opponents.iter().find(|slot| slot.player == 1).expect("opponent");
+		let opponent_pos = layout.map([
+			slot.center[0] - slot.half[0] + FIRST_PILL_INSET[0],
+			slot.center[1] - slot.half[1] + FIRST_PILL_INSET[1],
+		]);
+		assert!((firsts[0].pos[0] - opponent_pos[0]).abs() < 0.01);
+		assert!((firsts[0].pos[1] - opponent_pos[1]).abs() < 0.01);
+
+		view.starting_player = view.you;
+		let layout = Layout::new(&view, desktop);
+		let mut out = SceneOut::default();
+		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
+		let firsts: Vec<&SceneText> = out.texts.iter().filter(|text| text.text == "FIRST").collect();
+		assert_eq!(firsts.len(), 1);
+		let metrics = PanelMetrics::from_seat(&layout, view.you).expect("own panel");
+		let own_pos = layout.map([
+			metrics.left() + FIRST_PILL_INSET[0],
+			metrics.top() + FIRST_PILL_INSET[1],
+		]);
+		assert!((firsts[0].pos[0] - own_pos[0]).abs() < 0.01);
+		assert!((firsts[0].pos[1] - own_pos[1]).abs() < 0.01);
+
+		let insets = ui::Insets { left: 20.0, top: 12.0, right: 24.0, bottom: 16.0 };
+		let portrait = Viewport::new([393.0, 807.0], insets, true);
+		let layout = Layout::new(&view, portrait);
+		let mut out = SceneOut::default();
+		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
+		let firsts: Vec<&SceneText> = out.texts.iter().filter(|text| text.text == "FIRST").collect();
+		assert_eq!(firsts.len(), 1);
+		let own_pos = layout.map([142.0, layout.own_chips_center[1]]);
+		assert!((firsts[0].pos[0] - own_pos[0]).abs() < 0.01);
+		assert!((firsts[0].pos[1] - own_pos[1]).abs() < 0.01);
+
+		view.starting_player = 1;
+		let layout = Layout::new(&view, portrait);
+		let mut out = SceneOut::default();
+		screen.build_scene(&mut out, &layout, &view, &seats, now, CardStyle::Reference);
+		let firsts: Vec<&SceneText> = out.texts.iter().filter(|text| text.text == "FIRST").collect();
+		assert_eq!(firsts.len(), 1);
+		let slot = layout.opponents.iter().find(|slot| slot.player == 1).expect("opponent");
+		let opponent_pos = layout.map([
+			slot.center[0] - slot.half[0] + FIRST_PILL_INSET[0],
+			slot.center[1] - slot.half[1] + FIRST_PILL_INSET[1],
+		]);
+		assert!((firsts[0].pos[0] - opponent_pos[0]).abs() < 0.01);
+		assert!((firsts[0].pos[1] - opponent_pos[1]).abs() < 0.01);
 	}
 }
