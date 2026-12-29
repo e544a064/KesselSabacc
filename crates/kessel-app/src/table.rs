@@ -2817,7 +2817,7 @@ impl TableScreen {
 							. map(|id| seat_label_full(view, seats, *id))
 							. collect()
 						);
-						let verb = if outcome.winners.len() == 1 { "wins" } else { "win" };
+						let verb = winner_verb(view, &outcome.winners);
 						let text = format!("{} {} the game!", names.join(" and "), verb);
 						ui.add_space(6.0);
 						ui
@@ -4177,6 +4177,14 @@ fn draw_first_pill(
 	));
 }
 
+fn winner_verb(view: &PlayerView, winners: &[PlayerId]) -> &'static str {
+	if winners.len() == 1 && winners[0] != view.you {
+		"wins"
+	} else {
+		"win"
+	}
+}
+
 fn seat_label(view: &PlayerView, id: PlayerId) -> String {
 	if id == view.you {
 		"You".to_string()
@@ -4872,6 +4880,23 @@ mod tests {
 		let slot = layout.opponents.iter().find(|slot| slot.player == 1).expect("opponent");
 		let hidden_portrait = layout.map([slot.center[0], slot.center[1] + 46.0]);
 		assert!(token_hit_at(&layout, &view, hidden_portrait).is_none());
+	}
+
+	#[test]
+	fn game_over_winner_verb_agrees_with_you() {
+		let (view, seats) = banner_fixture();
+		let text = |winners: &[PlayerId]| {
+			let names: Vec<String> = (
+				winners
+				. iter()
+				. map(|id| seat_label_full(&view, &seats, *id))
+				. collect()
+			);
+			format!("{} {} the game!", names.join(" and "), winner_verb(&view, winners))
+		};
+		assert_eq!(text(&[view.you]), "You win the game!");
+		assert_eq!(text(&[1]), format!("{} wins the game!", seats[1].name));
+		assert_eq!(text(&[view.you, 1]), format!("You and {} win the game!", seats[1].name));
 	}
 
 	#[test]
