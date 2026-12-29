@@ -194,7 +194,9 @@ PowerShell equivalent for the base64 value:
 ```
 
 The workflow fails the Android job before publishing if any signing secret is missing.
-For a local signed release build, set `KESSEL_KEYSTORE_PATH`,
+It also verifies the keystore password, alias and key password before starting the Android
+build so a bad signing configuration fails quickly. For a local signed release build, set
+`KESSEL_KEYSTORE_PATH`,
 `KESSEL_KEYSTORE_PASSWORD`, `KESSEL_KEY_ALIAS` and `KESSEL_KEY_PASSWORD`, then run
 `./android/gradlew -p android assembleRelease`.
 

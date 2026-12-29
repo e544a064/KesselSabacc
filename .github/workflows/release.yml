@@ -200,6 +200,14 @@ jobs:
             exit 1
           fi
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$RUNNER_TEMP/kessel-release.keystore"
+      - name: Verify release signing key
+        shell: bash
+        env:
+          KESSEL_KEYSTORE_PATH: ${{ runner.temp }}/kessel-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: java android/scripts/VerifyReleaseKeystore.java
       - name: Build signed release APK
         shell: bash
         env:
