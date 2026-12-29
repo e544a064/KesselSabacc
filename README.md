@@ -140,9 +140,10 @@ A missing or empty `--data-dir` value prints usage and exits with code 2.
 Icons are generated from the same sand Sylop symbol geometry and palette as the in-game
 card glyph:
 
-- Desktop: black canvas with the sand Sylop emblem, generated as multi-size PNGs, a
-  Windows `.ico`, and a macOS `.icns` under `assets/icons/desktop/`. The diamond tips touch
-  the top and bottom edges. Windows builds embed the `.ico` and version info through
+- Desktop: round black disc with transparent corners and the sand Sylop emblem, generated
+  as multi-size PNGs, a Windows `.ico`, and a macOS `.icns` under
+  `assets/icons/desktop/`. The diamond tips touch the top and bottom of the disc, matching
+  Android's circular mask. Windows builds embed the `.ico` and version info through
   `crates/kessel-app/build.rs`; other desktop builds set a PNG window icon at runtime.
 - Android: adaptive icon with a solid black background, sand Sylop foreground sized to
   the 72 dp visible viewport (diamond tips at the top/bottom mask edges), and a monochrome

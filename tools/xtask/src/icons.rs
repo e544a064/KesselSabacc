@@ -133,9 +133,10 @@ fn fill_canvas_black(pixmap: &mut Pixmap) {
 
 fn render_desktop_icon(size: u32) -> Result<Pixmap> {
 	let mut pixmap = Pixmap::new(size, size).context("allocate desktop icon")?;
-	fill_canvas_black(&mut pixmap);
 	let side = size as f32;
-	draw_sylop(&mut pixmap, [side * 0.5, side * 0.5], side);
+	let center = [side * 0.5, side * 0.5];
+	fill_circle(&mut pixmap, center, side * 0.5, BLACK);
+	draw_sylop(&mut pixmap, center, side);
 	Ok(pixmap)
 }
 
@@ -473,11 +474,13 @@ mod tests {
 	#[test]
 	fn desktop_icon_has_black_background_and_sand_sylop() {
 		let pixmap = render_desktop_icon(128).unwrap();
-		assert_eq!(pixel(&pixmap, 0, 0), [0, 0, 0, 255]);
-		assert_eq!(pixel(&pixmap, 127, 0), [0, 0, 0, 255]);
-		assert_eq!(pixel(&pixmap, 0, 127), [0, 0, 0, 255]);
-		assert_eq!(pixel(&pixmap, 127, 127), [0, 0, 0, 255]);
+		assert_eq!(pixel(&pixmap, 0, 0), [0, 0, 0, 0]);
+		assert_eq!(pixel(&pixmap, 127, 0), [0, 0, 0, 0]);
+		assert_eq!(pixel(&pixmap, 0, 127), [0, 0, 0, 0]);
+		assert_eq!(pixel(&pixmap, 127, 127), [0, 0, 0, 0]);
 		let center = 64;
+		assert!(pixel(&pixmap, center, 0)[3] > 200);
+		assert!(pixel(&pixmap, 0, center)[3] > 200);
 		let sand = [SAND[0], SAND[1], SAND[2], 255];
 		assert_eq!(pixel(&pixmap, center, center), [0, 0, 0, 255]);
 		assert_eq!(pixel(&pixmap, center, center - 52), sand);
