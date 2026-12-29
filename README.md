@@ -69,8 +69,9 @@ adb shell am start -n com.kesselsabacc.game/android.app.NativeActivity
 
 `assembleDebug` runs `cargo ndk` for `arm64-v8a`, `armeabi-v7a` and `x86_64` by default
 and copies `libkessel_sabacc_android.so` into `app/src/main/jniLibs`. Pass `-PrustTargets=...` to
-build a subset. The debug APK is signed with the debug key; configure a release signing
-config before distributing a release build.
+build a subset. The debug APK is signed with the debug key. Release signing is configured
+through the `KESSEL_*` environment variables described under [Releases](#releases); without
+them `assembleRelease` produces an unsigned APK.
 
 On Android:
 
@@ -151,6 +152,50 @@ card glyph:
 - Regenerate after changing the icon geometry with `cargo run -p xtask -- icons`; use
   `--check` in CI to verify the checked-in assets are current.
 
+## Releases
+
+`.github/workflows/release.yml` builds and publishes packages when a version tag matching
+`vX.Y.Z` is pushed; the tag version must match `kessel-app`'s Cargo version. It can also be
+run manually from **Actions -> Release -> Run workflow** with an existing tag and an
+optional dry run that uploads workflow artifacts without creating a GitHub Release.
+
+Each platform archive contains the app plus `LICENSE`, `THIRD_PARTY_NOTICES.md`,
+`README.md` and `RULES.md`:
+
+- `kessel-sabacc-<version>-windows-x86_64.zip`: `kessel-sabacc.exe`.
+- `kessel-sabacc-<version>-linux-x86_64.zip`: `kessel-sabacc`.
+- `kessel-sabacc-<version>-macos-universal.zip`: universal `Kessel Sabacc.app`
+  (x86_64 + arm64), unsigned and not notarized; on first launch, right-click -> Open.
+- `kessel-sabacc-<version>-android.zip`: signed APK for `arm64-v8a`, `armeabi-v7a` and
+  `x86_64`. The same APK is also attached directly, and `SHA256SUMS.txt` lists checksums
+  for all uploaded files.
+
+Android release signing reads four repository secrets:
+
+- `ANDROID_KEYSTORE_BASE64`: base64 of the release keystore file.
+- `ANDROID_KEYSTORE_PASSWORD`: keystore password.
+- `ANDROID_KEY_ALIAS`: key alias.
+- `ANDROID_KEY_PASSWORD`: key password.
+
+Create a keystore once and keep it backed up (`.gitignore` excludes `*.keystore`):
+
+```sh
+keytool -genkeypair -v -keystore kessel-release.keystore -alias kessel-sabacc \
+  -keyalg RSA -keysize 4096 -validity 10000
+base64 -w0 kessel-release.keystore
+```
+
+PowerShell equivalent for the base64 value:
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("kessel-release.keystore"))
+```
+
+The workflow fails the Android job before publishing if any signing secret is missing.
+For a local signed release build, set `KESSEL_KEYSTORE_PATH`,
+`KESSEL_KEYSTORE_PASSWORD`, `KESSEL_KEY_ALIAS` and `KESSEL_KEY_PASSWORD`, then run
+`./android/gradlew -p android assembleRelease`.
+
 ## Tests and checks
 
 ```powershell
@@ -166,7 +211,9 @@ cargo test -p kessel-net online_invite_join_works_over_n0_discovery -- --ignored
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) runs `style-check`, `cargo test --workspace`
-and a release build on Windows, Linux and macOS, plus an Android debug compile job.
+and a release build on Windows, Linux and macOS, plus an Android debug compile job. The
+release workflow (`.github/workflows/release.yml`) validates tagged releases and publishes
+the packaged desktop and Android builds.
 
 Covered automatically:
 
@@ -234,8 +281,8 @@ Manual/visual checks performed:
 - Android backgrounding pauses rendering and can interrupt online play. A hosted table is
   not a foreground service and may lose clients while backgrounded; the client reconnect
   window is short (about 11 seconds). There is no saved/resumable match.
-- Only the debug APK is configured out of the box; release signing, Play Store packaging
-  assets, and real-device performance testing remain release work.
+- Release signing is wired to GitHub secrets for tagged builds; Play Store packaging
+  assets and real-device performance testing remain release work.
 - Emulator testing covers layout, input, lifecycle, clipboard and safe areas. Wi-Fi/mobile
   handoff and long online sessions still need physical-device verification.
 

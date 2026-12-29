@@ -8,6 +8,38 @@ val rustTargets = (
 	providers.gradleProperty("rustTargets").orNull ?: "arm64-v8a,armeabi-v7a,x86_64"
 ).split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
+val releaseVersionName = (
+	providers.gradleProperty("kesselVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.0"
+)
+val releaseVersionCode = (
+	providers.gradleProperty("kesselVersionCode").orNull?.toIntOrNull() ?: 1
+)
+val releaseKeystorePath = (
+	providers.environmentVariable("KESSEL_KEYSTORE_PATH").orNull?.takeIf { it.isNotBlank() }
+)
+val releaseKeystorePassword = (
+	providers.environmentVariable("KESSEL_KEYSTORE_PASSWORD").orNull?.takeIf { it.isNotBlank() }
+)
+val releaseKeyAlias = (
+	providers.environmentVariable("KESSEL_KEY_ALIAS").orNull?.takeIf { it.isNotBlank() }
+)
+val releaseKeyPassword = (
+	providers.environmentVariable("KESSEL_KEY_PASSWORD").orNull?.takeIf { it.isNotBlank() }
+)
+val releaseSigningValues = listOf(
+	releaseKeystorePath,
+	releaseKeystorePassword,
+	releaseKeyAlias,
+	releaseKeyPassword,
+)
+val hasReleaseSigning = releaseSigningValues.all { it != null }
+if (!hasReleaseSigning && releaseSigningValues.any { it != null }) {
+	throw GradleException(
+		"Android release signing requires KESSEL_KEYSTORE_PATH, KESSEL_KEYSTORE_PASSWORD, " +
+		"KESSEL_KEY_ALIAS and KESSEL_KEY_PASSWORD",
+	)
+}
+
 val cargoBin = File(System.getProperty("user.home"), ".cargo/bin")
 val cargoCommand = File(cargoBin, "cargo").takeIf { it.exists() }?.absolutePath ?: "cargo"
 
@@ -53,13 +85,27 @@ android {
 		applicationId = "com.kesselsabacc.game"
 		minSdk = 24
 		targetSdk = 35
-		versionCode = 1
-		versionName = "0.1.0"
+		versionCode = releaseVersionCode
+		versionName = releaseVersionName
+	}
+
+	signingConfigs {
+		if (hasReleaseSigning) {
+			create("release") {
+				storeFile = file(releaseKeystorePath!!)
+				storePassword = releaseKeystorePassword
+				keyAlias = releaseKeyAlias
+				keyPassword = releaseKeyPassword
+			}
+		}
 	}
 
 	buildTypes {
 		release {
 			isMinifyEnabled = false
+			if (hasReleaseSigning) {
+				signingConfig = signingConfigs.getByName("release")
+			}
 		}
 	}
 
