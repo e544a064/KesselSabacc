@@ -228,6 +228,26 @@ Manual/visual checks performed:
   currently reports **0 errors, 0 warnings**. Clippy still reports style-level
   suggestions (collapsible `if`s, `too_many_arguments` on draw helpers, etc.).
 
+## Fan project and trademark notice
+
+Kessel Sabacc is an unofficial, non-commercial fan project. It is not affiliated with,
+endorsed by, sponsored by, or approved by Lucasfilm Ltd., The Walt Disney Company, or
+any of their subsidiaries or affiliates.
+
+Star Wars, Kessel Sabacc, and all related names, characters, logos, and marks are the
+trademarks or other intellectual property of Lucasfilm Ltd. and/or The Walt Disney
+Company. All rights in those marks remain with their respective owners. Official project
+releases are non-commercial: they are distributed free of charge for personal fan use
+and are not sold or licensed for commercial use.
+
+The GPL-3.0-only license below covers the original source code and other original
+contributions in this repository; it does not grant any rights to Star Wars, Disney, or
+other third-party intellectual property.
+
+## Credits
+
+- Kessel Sabaac v3 card designs by [u/Gold-Ad-4525](https://www.reddit.com/r/StarWarsSabacc/comments/1exatgi/kessel_sabaac_v3/), redrawn in code as vector shapes.
+
 ## License
 
 Copyright (C) 2026 Kessel Sabacc contributors.

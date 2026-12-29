@@ -1059,6 +1059,17 @@ fn menu_screen(
 						. size(small)
 						. color(c32(TEXT_DIM)),
 					);
+					ui.add_space(4.0);
+					ui.add(
+						egui::Label::new(
+							RichText::new(
+								"Unofficial non-commercial fan project. Not affiliated with or endorsed by Lucasfilm or Disney.",
+							)
+							. size((small * 0.9).max(9.0))
+							. color(c32(TEXT_DIM)),
+						)
+						. wrap(),
+					);
 				}
 			});
 		});
