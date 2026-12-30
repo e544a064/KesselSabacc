@@ -42,6 +42,8 @@ use winit::window::Icon;
 use crate::art::*;
 use crate::outline;
 use crate::platform::Platform;
+use crate::platform::QrScanResult;
+use crate::qr::QrMatrix;
 use crate::session::TableSession;
 use crate::session::seed_from_clock;
 use crate::session::seats_from_lobby;
@@ -210,6 +212,15 @@ struct HostLobby {
 	handle: HostHandle,
 	lobby: Option<LobbyState>,
 	joins: Vec<PendingJoinUi>,
+	qr_visible: bool,
+	qr_cache: Option<QrCache>,
+}
+
+struct QrCache {
+	invite: String,
+	matrix: QrMatrix,
+	texture: egui::TextureHandle,
+	png: Option<Vec<u8>>,
 }
 
 struct PendingJoinUi {
@@ -222,6 +233,7 @@ struct JoinScreen {
 	invite: String,
 	client: Option<ClientHandle>,
 	error: Option<String>,
+	scan_pending: bool,
 }
 
 struct ClientLobby {
@@ -568,7 +580,13 @@ impl App {
 		);
 		let previous = std::mem::replace(
 			&mut self.screen,
-			Screen::HostLobby(HostLobby { handle, lobby: None, joins: Vec::new() }),
+			Screen::HostLobby(HostLobby {
+				handle,
+				lobby: None,
+				joins: Vec::new(),
+				qr_visible: false,
+				qr_cache: None,
+			}),
 		);
 		self.begin_screen_open(previous);
 	}
@@ -782,6 +800,22 @@ impl App {
 			motion: ScreenMotion::Predictive,
 			finish: ScreenFinish::None,
 		});
+	}
+
+	fn process_qr_scan(&mut self) {
+		let Screen::Join(join) = &mut self.screen else {
+			return;
+		};
+		if !join.scan_pending {
+			return;
+		}
+		let Some(result) = self.platform.take_qr_scan_result() else {
+			return;
+		};
+		join.scan_pending = false;
+		if apply_qr_scan_result(join, result) {
+			self.toast = Some(("Invite scanned.".to_string(), Instant::now()));
+		}
 	}
 
 	fn apply_predictive_progress(&mut self, progress: f32) {
@@ -1013,6 +1047,7 @@ impl App {
 							invite,
 							client: None,
 							error: Some(reason),
+							scan_pending: false,
 						});
 						self.begin_screen_open(previous);
 						return;
@@ -1327,6 +1362,7 @@ impl App {
 		self.advance_screen_transition(now);
 		self.sync_back_platform();
 		self.process_back_gesture(now);
+		self.process_qr_scan();
 		let [w, _] = viewport.content_size();
 
 		// Menu-style backdrop for everything except the table.
@@ -1582,6 +1618,27 @@ fn theme_font(w: f32) -> f32 {
 
 fn touch_ui() -> bool {
 	cfg!(target_os = "android") || std::env::var_os("KESSEL_TOUCH_UI").is_some()
+}
+
+fn apply_qr_scan_result(join: &mut JoinScreen, result: QrScanResult) -> bool {
+	match result {
+		QrScanResult::Scanned(text) => {
+			let trimmed = text.trim();
+			if kessel_net::parse_invite(trimmed).is_ok() {
+				join.invite = trimmed.to_string();
+				join.error = None;
+				true
+			} else {
+				join.error = Some("That QR code is not a Kessel Sabacc invite.".to_string());
+				false
+			}
+		}
+		QrScanResult::Cancelled => false,
+		QrScanResult::Error(message) => {
+			join.error = Some(message);
+			false
+		}
+	}
 }
 
 fn screen_layer(
@@ -1879,7 +1936,12 @@ fn menu_screen(
 						*go = (
 							Some(
 								Screen::Join(
-									JoinScreen { invite: String::new(), client: None, error: None },
+									JoinScreen {
+										invite: String::new(),
+										client: None,
+										error: None,
+										scan_pending: false,
+									},
 								),
 							)
 						);
@@ -2058,6 +2120,22 @@ fn setup_screen(
 	});
 }
 
+fn ensure_qr_cache(cache: &mut Option<QrCache>, invite: &str, ctx: &EguiContext) -> bool {
+	if cache.as_ref().is_some_and(|cache| cache.invite == invite) {
+		return true;
+	}
+	let Some(matrix) = QrMatrix::encode(invite) else {
+		return false;
+	};
+	let texture = ctx.load_texture(
+		"kessel_invite_qr",
+		matrix.to_color_image(),
+		egui::TextureOptions::NEAREST,
+	);
+	*cache = Some(QrCache { invite: invite.to_string(), matrix, texture, png: None });
+	true
+}
+
 fn lobby_ui(
 	ui: &mut egui::Ui,
 	viewport: Viewport,
@@ -2075,6 +2153,21 @@ fn lobby_ui(
 	let mut start = false;
 	let mut changed = false;
 	let mut handled_requests: Vec<u64> = Vec::new();
+	let mut toggle_qr = false;
+	let mut share_invite = false;
+	let invite_for_qr = lobby.lobby.as_ref().map(|state| state.invite.clone());
+	let mut qr_visible = lobby.qr_visible;
+	if qr_visible {
+		if let Some(invite) = invite_for_qr.as_deref() {
+			if !ensure_qr_cache(&mut lobby.qr_cache, invite, ui.ctx()) {
+				lobby.qr_visible = false;
+				qr_visible = false;
+				*toast = Some("Could not generate a QR code for this invite.".to_string());
+			}
+		} else {
+			qr_visible = false;
+		}
+	}
 	screen_layer(ui, viewport, alpha, interactive, |ui| {
 	ui.vertical_centered(|ui| {
 		ui.add_space((h * 0.025).max(6.0));
@@ -2115,6 +2208,16 @@ fn lobby_ui(
 							}
 							*toast = Some("Invite code copied to the clipboard.".to_string());
 						}
+						let qr_label = if qr_visible { "Hide QR code" } else { "Show QR code" };
+						if ui.add(ui::button(qr_label, font, viewport)).clicked() {
+							toggle_qr = true;
+						}
+						if (
+							platform.has_native_share()
+							&& ui.add(ui::button("Share invite", font, viewport)).clicked()
+						) {
+							share_invite = true;
+						}
 					});
 					egui::Frame::new()
 					. fill(Color32::from_rgba_unmultiplied(6, 8, 14, 255))
@@ -2134,6 +2237,40 @@ fn lobby_ui(
 						);
 					});
 					ui.label(RichText::new("Friends choose 'Join Game' and paste this code. Keep this window open: you are the host and referee. If you leave, the table closes.").size(small).color(c32(TEXT_DIM)));
+					if qr_visible {
+						if let Some(cache) = lobby.qr_cache.as_ref() {
+							let side = viewport.fit_width((w * 0.34).clamp(180.0, 260.0), 48.0);
+							let panel_side = side + 20.0;
+							ui.add_space(10.0);
+							ui.vertical_centered(|ui| {
+								let (rect, _) = ui.allocate_exact_size(
+									egui::vec2(panel_side, panel_side),
+									egui::Sense::hover(),
+								);
+								ui
+								. painter()
+								. rect_filled(rect, egui::CornerRadius::same(10), Color32::WHITE);
+								let image_rect = egui::Rect::from_center_size(
+									rect.center(),
+									egui::vec2(side, side),
+								);
+								ui.painter().image(
+									cache.texture.id(),
+									image_rect,
+									egui::Rect::from_min_max(
+										egui::pos2(0.0, 0.0),
+										egui::pos2(1.0, 1.0),
+									),
+									Color32::WHITE,
+								);
+								ui.label(
+									RichText::new("Scan with Join Game on Android.")
+									. size(small)
+									. color(c32(TEXT_DIM)),
+								);
+							});
+						}
+					}
 					ui.add_space(10.0);
 
 					// Join requests.
@@ -2290,6 +2427,28 @@ fn lobby_ui(
 		});
 	});
 	});
+	if toggle_qr {
+		lobby.qr_visible = !lobby.qr_visible;
+	}
+	if share_invite {
+		if let Some(invite) = lobby.lobby.as_ref().map(|state| state.invite.clone()) {
+			if ensure_qr_cache(&mut lobby.qr_cache, &invite, ui.ctx()) {
+				let png = lobby.qr_cache.as_mut().and_then(|cache| {
+					if cache.png.is_none() {
+						cache.png = cache.matrix.to_png(768);
+					}
+					cache.png.clone()
+				});
+				match png {
+					Some(png) if platform.share_invite_image(&invite, &png) => {}
+					Some(_) => *toast = Some("Could not open the share sheet.".to_string()),
+					None => *toast = Some("Could not generate the QR code image.".to_string()),
+				}
+			} else {
+				*toast = Some("Could not generate a QR code for this invite.".to_string());
+			}
+		}
+	}
 	let _ = changed;
 	if !handled_requests.is_empty() {
 		lobby.joins.retain(|request| !handled_requests.contains(&request.request_id));
@@ -2344,6 +2503,40 @@ fn join_ui(
 						. font(egui::FontId::monospace(font)),
 					);
 					ui.label(RichText::new("It starts with  kessel2:  and is a long string of letters, digits and dashes. Paste it exactly as copied.").size(small).color(c32(TEXT_DIM)));
+					let busy = join.client.is_some();
+					if platform.has_camera_scanner() {
+						ui.add_space(6.0);
+						let height = viewport.touch_height((font * 2.2).max(32.0));
+						if (
+							ui
+							. add_enabled(
+								!busy && !join.scan_pending,
+								egui::Button::new(
+									RichText::new("Scan QR code with camera").size(font),
+								)
+								. min_size(egui::vec2(width, height)),
+							)
+							. clicked()
+						) {
+							if platform.start_qr_scan() {
+								join.scan_pending = true;
+								join.error = None;
+							} else {
+								join.error = Some("Camera scanner is unavailable.".to_string());
+							}
+						}
+						if join.scan_pending {
+							ui.horizontal_wrapped(|ui| {
+								ui.spinner();
+								ui
+								. label(
+									RichText::new("Waiting for the camera...")
+									. size(small)
+									. color(c32(TEXT_DIM)),
+								);
+							});
+						}
+					}
 					if platform.has_native_clipboard() {
 						ui.add_space(6.0);
 						let height = viewport.touch_height((font * 2.2).max(30.0));
@@ -2374,8 +2567,7 @@ fn join_ui(
 						ui.add_space(4.0);
 					}
 					let height = viewport.touch_height((font * 2.7).max(32.0));
-					let busy = join.client.is_some();
-					let can_join = !busy && !join.invite.trim().is_empty();
+					let can_join = !busy && !join.scan_pending && !join.invite.trim().is_empty();
 					if (
 						ui
 						. add_enabled(
@@ -2577,6 +2769,36 @@ mod tests {
 			assert_eq!(context.enabled(), index != 0);
 		}
 		assert!(BackContext::from_index(10).is_none());
+	}
+
+	#[test]
+	fn qr_scan_result_validation_updates_join_fields() {
+		let mut join = JoinScreen {
+			invite: String::new(),
+			client: None,
+			error: None,
+			scan_pending: true,
+		};
+		let invite = kessel_net::encode_invite(&iroh::EndpointAddr::new(SecretKey::generate().public()));
+		assert!(apply_qr_scan_result(
+			&mut join,
+			QrScanResult::Scanned(format!("  {invite}\n")),
+		));
+		assert_eq!(join.invite, invite);
+		assert_eq!(join.error, None);
+		assert!(!apply_qr_scan_result(
+			&mut join,
+			QrScanResult::Scanned("https://example.com/not-an-invite".to_string()),
+		));
+		assert!(join.error.is_some());
+		join.error = None;
+		assert!(!apply_qr_scan_result(&mut join, QrScanResult::Cancelled));
+		assert_eq!(join.error, None);
+		assert!(!apply_qr_scan_result(
+			&mut join,
+			QrScanResult::Error("Camera permission is needed.".to_string()),
+		));
+		assert_eq!(join.error.as_deref(), Some("Camera permission is needed."));
 	}
 
 	#[test]

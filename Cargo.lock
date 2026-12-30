@@ -2253,6 +2253,7 @@ dependencies = [
  "kessel-render",
  "png",
  "pollster",
+ "qrcode",
  "tokio",
  "wgpu",
  "winit",
@@ -3682,6 +3683,12 @@ name = "pxfm"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-error"

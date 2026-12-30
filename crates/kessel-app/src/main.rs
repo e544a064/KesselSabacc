@@ -10,6 +10,7 @@ mod art;
 mod outline;
 mod paths;
 mod platform;
+mod qr;
 mod session;
 mod table;
 mod ui;

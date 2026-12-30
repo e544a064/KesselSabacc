@@ -12,7 +12,7 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 
 ## License overview
 
-- **Apache License 2.0** (`Apache-2.0`): 418 license notice(s)
+- **Apache License 2.0** (`Apache-2.0`): 419 license notice(s)
 - **MIT License** (`MIT`): 129 license notice(s)
 - **ISC License** (`ISC`): 24 license notice(s)
 - **Unicode License v3** (`Unicode-3.0`): 20 license notice(s)
@@ -352,6 +352,7 @@ cargo about generate about.hbs --locked --fail -o THIRD_PARTY_NOTICES.md
 - `proc-macro2 1.0.107` - MIT OR Apache-2.0
 - `profiling 1.0.18` - MIT OR Apache-2.0
 - `pxfm 0.2.4` - BSD-3-Clause OR Apache-2.0
+- `qrcode 0.15.0` - MIT OR Apache-2.0
 - `quick-error 2.0.1` - MIT OR Apache-2.0
 - `quick-xml 0.41.0` - MIT
 - `quick-xml 0.42.0` - MIT
@@ -1473,7 +1474,7 @@ Used by: `deranged 0.5.9`
 
 ### Apache License 2.0 (`Apache-2.0`)
 
-Used by: `as-raw-xcb-connection 1.0.1`, `cmov 0.5.4`, `ctutils 0.4.9`, `identity-hash 0.1.0`, `kurbo 0.13.2`, `lru-slab 0.1.3`, `nohash-hasher 0.2.0`, `polycool 0.4.0`, `raw-window-metal 1.1.0`, `serdect 0.4.3`, `static_assertions 1.1.0`, `tinyvec 1.13.3`, `utf8_iter 1.1.0`, `utf_types 1.0.0`, `x11rb-protocol 0.13.2`, `x11rb 0.13.2`, `zeroize 1.9.2`, `zeroize_derive 1.5.0`
+Used by: `as-raw-xcb-connection 1.0.1`, `cmov 0.5.4`, `ctutils 0.4.9`, `identity-hash 0.1.0`, `kurbo 0.13.2`, `lru-slab 0.1.3`, `nohash-hasher 0.2.0`, `polycool 0.4.0`, `qrcode 0.15.0`, `raw-window-metal 1.1.0`, `serdect 0.4.3`, `static_assertions 1.1.0`, `tinyvec 1.13.3`, `utf8_iter 1.1.0`, `utf_types 1.0.0`, `x11rb-protocol 0.13.2`, `x11rb 0.13.2`, `zeroize 1.9.2`, `zeroize_derive 1.5.0`
 
 ````text
 

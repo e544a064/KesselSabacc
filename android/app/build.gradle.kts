@@ -82,8 +82,13 @@ dependencies {
 		exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk7")
 		exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
 	}
+	implementation("androidx.camera:camera-camera2:1.4.2")
+	implementation("androidx.camera:camera-core:1.4.2")
+	implementation("androidx.camera:camera-lifecycle:1.4.2")
+	implementation("androidx.camera:camera-view:1.4.2")
 	implementation("androidx.core:core:1.13.1")
 	implementation("androidx.games:games-activity:4.4.0")
+	implementation("com.google.zxing:core:3.5.3")
 }
 
 android {

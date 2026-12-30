@@ -8,6 +8,14 @@ pub struct BackGesture {
 	pub context: usize,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QrScanResult {
+	Scanned(String),
+	Cancelled,
+	Error(String),
+}
+
 #[cfg(target_os = "android")]
 #[derive(Clone)]
 pub struct Platform {
@@ -39,6 +47,26 @@ impl Platform {
 	pub fn copy_text(&self, _text: &str) {}
 
 	pub fn paste_text(&self) -> Option<String> {
+		None
+	}
+
+	pub fn has_native_share(&self) -> bool {
+		false
+	}
+
+	pub fn share_invite_image(&self, _invite: &str, _png: &[u8]) -> bool {
+		false
+	}
+
+	pub fn has_camera_scanner(&self) -> bool {
+		false
+	}
+
+	pub fn start_qr_scan(&self) -> bool {
+		false
+	}
+
+	pub fn take_qr_scan_result(&self) -> Option<QrScanResult> {
 		None
 	}
 
@@ -194,6 +222,85 @@ impl Platform {
 			let text = jni::objects::JString::from(value);
 			let text: String = env.get_string(&text).ok()?.into();
 			Some(text)
+		})
+	}
+
+	pub fn has_native_share(&self) -> bool {
+		true
+	}
+
+	pub fn share_invite_image(&self, invite: &str, png: &[u8]) -> bool {
+		let shared = self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let invite = env.new_string(invite).ok()?;
+			let bytes = env.byte_array_from_slice(png).ok()?;
+			let bytes = jni::objects::JObject::from(bytes);
+			let result = env.call_static_method(
+				class,
+				"shareInvite",
+				"(Landroid/app/Activity;Ljava/lang/String;[B)V",
+				&[
+					jni::objects::JValue::Object(&activity),
+					jni::objects::JValue::Object(&invite),
+					jni::objects::JValue::Object(&bytes),
+				],
+			);
+			if result.is_err() {
+				let _ = env.exception_clear();
+				return None;
+			}
+			Some(())
+		});
+		shared.is_some()
+	}
+
+	pub fn has_camera_scanner(&self) -> bool {
+		true
+	}
+
+	pub fn start_qr_scan(&self) -> bool {
+		let started = self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let result = env.call_static_method(
+				class,
+				"startQrScan",
+				"(Landroid/app/Activity;)V",
+				&[jni::objects::JValue::Object(&activity)],
+			);
+			if result.is_err() {
+				let _ = env.exception_clear();
+				return None;
+			}
+			Some(())
+		});
+		started.is_some()
+	}
+
+	pub fn take_qr_scan_result(&self) -> Option<QrScanResult> {
+		self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let value = (
+				env
+				. call_static_method(class, "takeQrScanResult", "()Ljava/lang/String;", &[])
+				. ok()?
+				. l()
+				. ok()?
+			);
+			if value.is_null() {
+				return None;
+			}
+			let text = jni::objects::JString::from(value);
+			let text: String = env.get_string(&text).ok()?.into();
+			let (status, payload) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+			match status {
+				"1" => Some(QrScanResult::Scanned(payload.to_string())),
+				"2" => Some(QrScanResult::Cancelled),
+				"3" => Some(QrScanResult::Error(payload.to_string())),
+				_ => None,
+			}
 		})
 	}
 

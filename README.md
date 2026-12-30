@@ -95,6 +95,10 @@ On Android:
   and on the main menu moves the task to the background.
 - The join screen has a **Paste invite from clipboard** button, and the host lobby copies
   invites to the Android system clipboard.
+- The host lobby can show the invite as a QR code behind a **Show QR code** button. On
+  Android, **Share invite** sends the QR image and invite text through the system share
+  sheet. The Android join screen has a camera scanner button that scans the host's QR code
+  (CameraX + ZXing, with runtime camera permission) and fills in the invite field.
 
 ### Data directory and portable mode (desktop)
 
