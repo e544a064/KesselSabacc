@@ -77,6 +77,15 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders"
 	dependsOn(buildRust)
 }
 
+dependencies {
+	implementation("androidx.appcompat:appcompat:1.7.0") {
+		exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk7")
+		exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
+	}
+	implementation("androidx.core:core:1.13.1")
+	implementation("androidx.games:games-activity:4.4.0")
+}
+
 android {
 	namespace = "com.kesselsabacc.game"
 	compileSdk = 35

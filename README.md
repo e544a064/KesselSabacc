@@ -76,9 +76,11 @@ them `assembleRelease` produces an unsigned APK.
 On Android:
 
 - The activity is locked to `sensorPortrait` and uses `KesselActivity`, a thin subclass of
-  `android.app.NativeActivity`, with a small `PlatformBridge` Java helper for window insets,
-  clipboard access, predictive back callbacks, moving the task to the back, and
-  fatal-error dialogs.
+  AndroidX `GameActivity` (via `android-activity`/`winit`'s `game-activity` backend), with a
+  small `PlatformBridge` Java helper for window insets, clipboard access, predictive back
+  callbacks, moving the task to the back, and fatal-error dialogs. `GameActivity` keeps
+  input on the normal view path, so Android feeds back-gesture motion events into the
+  predictive-back dispatcher and delivers continuous `onBackProgressed` progress.
 - `identity.key` and `prefs.txt` live in the app's internal files directory
   (`AndroidApp::internal_data_path()`), not in shared storage.
 - Safe-area insets from status/navigation bars, display cutouts and the soft keyboard are
