@@ -40,11 +40,13 @@ use winit::window::WindowId;
 use winit::window::Icon;
 
 use crate::art::*;
+use crate::outline;
 use crate::platform::Platform;
 use crate::session::TableSession;
 use crate::session::seed_from_clock;
 use crate::session::seats_from_lobby;
 use crate::table::SceneOut;
+use crate::table::TableBackContext;
 use crate::table::TableScreen;
 use crate::ui;
 use crate::ui::Viewport;
@@ -54,6 +56,69 @@ const HOST_BOT_DELAY_MS: u64 = 700;
 const ANDROID_MIN_RENDER_SCALE: f32 = 0.5;
 const ANDROID_RENDER_SCALE_STEP: f32 = 0.1;
 const ANDROID_SLOW_FRAME_SECONDS: f32 = 0.0178;
+const SCREEN_FADE_SECONDS: f32 = 0.20;
+
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackContext {
+	MainMenu = 0,
+	SoloSetup = 1,
+	HostSetup = 2,
+	Join = 3,
+	ClientLobby = 4,
+	HostLobby = 5,
+	TableLeaveConfirm = 6,
+	TableTokenPanel = 7,
+	TableRules = 8,
+	TableDefault = 9,
+}
+
+impl BackContext {
+	fn from_index(index: usize) -> Option<BackContext> {
+		match index {
+			0 => Some(BackContext::MainMenu),
+			1 => Some(BackContext::SoloSetup),
+			2 => Some(BackContext::HostSetup),
+			3 => Some(BackContext::Join),
+			4 => Some(BackContext::ClientLobby),
+			5 => Some(BackContext::HostLobby),
+			6 => Some(BackContext::TableLeaveConfirm),
+			7 => Some(BackContext::TableTokenPanel),
+			8 => Some(BackContext::TableRules),
+			9 => Some(BackContext::TableDefault),
+			_ => None,
+		}
+	}
+
+	fn enabled(self) -> bool {
+		self != BackContext::MainMenu
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenFinish {
+	None,
+	ToMenu,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScreenMotion {
+	Timer { from: f32, to: f32, started: Instant, duration: f32 },
+	Predictive,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScreenTransition {
+	alpha: f32,
+	predictive_start: f32,
+	motion: ScreenMotion,
+	finish: ScreenFinish,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveBackGesture {
+	progress: f32,
+}
 
 pub struct App {
 	runtime: tokio::runtime::Runtime,
@@ -67,6 +132,10 @@ pub struct App {
 	background: Option<BackgroundCache>,
 	background_kind: u8,
 	screen: Screen,
+	screen_transition: Option<ScreenTransition>,
+	back_gesture: Option<ActiveBackGesture>,
+	last_back_gesture_seq: u64,
+	last_back_config: Option<(usize, bool)>,
 	toast: Option<(String, Instant)>,
 	started: Instant,
 	fps_log: bool,
@@ -407,6 +476,10 @@ impl App {
 			background: None,
 			background_kind: 1,
 			screen: Screen::Menu,
+			screen_transition: None,
+			back_gesture: None,
+			last_back_gesture_seq: 0,
+			last_back_config: None,
 			toast: prefs_error.map(|text| (text, Instant::now())),
 			started: Instant::now(),
 			fps_log: std::env::var_os("KESSEL_FPS_LOG").is_some() || fps_marker,
@@ -461,6 +534,7 @@ impl App {
 			settings,
 		);
 		self.screen = Screen::HostLobby(HostLobby { handle, lobby: None, joins: Vec::new() });
+		self.begin_screen_open();
 	}
 
 	fn start_solo(&mut self, setup: SetupState) {
@@ -471,44 +545,274 @@ impl App {
 			early_reveal_on_all_stand: setup.early_reveal,
 		};
 		match TableSession::solo(config, seed_from_clock(), SOLO_BOT_DELAY_MS) {
-			Some(session) => self.screen = Screen::Table(TableScreen::new(session)),
+			Some(session) => {
+				self.screen_transition = None;
+				self.screen = Screen::Table(TableScreen::new(session));
+			}
 			None => self.show_toast("Could not start a game with those settings."),
 		}
 	}
 
 	fn handle_back(&mut self, event_loop: &ActiveEventLoop) {
-		let mut to_menu = false;
-		let mut exit = false;
-		match &mut self.screen {
-			Screen::Menu => {
-				if !self.platform.move_task_to_back() {
-					exit = true;
-				}
+		if matches!(self.screen, Screen::Menu) {
+			if !self.platform.move_task_to_back() {
+				self.shutdown_sessions();
+				self.save_name_if_dirty();
+				event_loop.exit();
 			}
-			Screen::SoloSetup(_) | Screen::HostSetup(_) => to_menu = true,
-			Screen::HostLobby(lobby) => {
-				lobby.handle.shutdown();
-				to_menu = true;
-			}
-			Screen::Join(join) => {
-				if let Some(client) = &join.client {
-					client.shutdown();
-				}
-				to_menu = true;
-			}
-			Screen::ClientLobby(lobby) => {
-				lobby.handle.shutdown();
-				to_menu = true;
-			}
-			Screen::Table(table) => table.handle_back(),
+		} else if let Screen::Table(table) = &mut self.screen {
+			table.handle_back();
+		} else {
+			self.begin_screen_close();
 		}
-		if exit {
-			self.shutdown_sessions();
-			self.save_name_if_dirty();
-			event_loop.exit();
+	}
+
+	fn screen_alpha(&self) -> f32 {
+		self.screen_transition.map(|transition| transition.alpha).unwrap_or(1.0)
+	}
+
+	fn begin_screen_open(&mut self) {
+		if matches!(self.screen, Screen::Menu | Screen::Table(_)) {
+			self.screen_transition = None;
+			return;
 		}
-		if to_menu {
-			self.screen = Screen::Menu;
+		self.screen_transition = Some(ScreenTransition {
+			alpha: 0.0,
+			predictive_start: 0.0,
+			motion: ScreenMotion::Timer {
+				from: 0.0,
+				to: 1.0,
+				started: Instant::now(),
+				duration: SCREEN_FADE_SECONDS,
+			},
+			finish: ScreenFinish::None,
+		});
+	}
+
+	fn begin_screen_close(&mut self) {
+		if matches!(self.screen, Screen::Menu | Screen::Table(_)) {
+			return;
+		}
+		self.back_gesture = None;
+		let alpha = self.screen_alpha().clamp(0.0, 1.0);
+		if alpha <= 0.001 {
+			self.finish_screen_to_menu();
+			return;
+		}
+		let duration = (SCREEN_FADE_SECONDS * alpha.max(0.25)).max(0.06);
+		self.screen_transition = Some(ScreenTransition {
+			alpha,
+			predictive_start: alpha,
+			motion: ScreenMotion::Timer {
+				from: alpha,
+				to: 0.0,
+				started: Instant::now(),
+				duration,
+			},
+			finish: ScreenFinish::ToMenu,
+		});
+	}
+
+	fn finish_screen_to_menu(&mut self) {
+		self.screen_transition = None;
+		self.back_gesture = None;
+		self.shutdown_sessions();
+		self.screen = Screen::Menu;
+	}
+
+	fn advance_screen_transition(&mut self, now: Instant) {
+		let Some(transition) = self.screen_transition else {
+			return;
+		};
+		let ScreenMotion::Timer {
+			from,
+			to,
+			started,
+			duration,
+		} = transition.motion else {
+			return;
+		};
+		let progress = now.duration_since(started).as_secs_f32() / duration.max(0.001);
+		if progress >= 1.0 {
+			match transition.finish {
+				ScreenFinish::ToMenu => self.finish_screen_to_menu(),
+				ScreenFinish::None => self.screen_transition = None,
+			}
+			return;
+		}
+		if let Some(transition) = self.screen_transition.as_mut() {
+			transition.alpha = from + (to - from) * outline::smoothstep(progress);
+		}
+	}
+
+	fn back_context(&self) -> BackContext {
+		match &self.screen {
+			Screen::Menu => BackContext::MainMenu,
+			Screen::SoloSetup(_) => BackContext::SoloSetup,
+			Screen::HostSetup(_) => BackContext::HostSetup,
+			Screen::Join(_) => BackContext::Join,
+			Screen::ClientLobby(_) => BackContext::ClientLobby,
+			Screen::HostLobby(_) => BackContext::HostLobby,
+			Screen::Table(table) => match table.back_context() {
+				TableBackContext::LeaveConfirm => BackContext::TableLeaveConfirm,
+				TableBackContext::TokenPanel => BackContext::TableTokenPanel,
+				TableBackContext::Rules => BackContext::TableRules,
+				TableBackContext::Default => BackContext::TableDefault,
+			},
+		}
+	}
+
+	fn sync_back_platform(&mut self) {
+		let context = self.back_context();
+		let key = (context as usize, context.enabled());
+		if self.last_back_config != Some(key) {
+			self.platform.configure_back(key.0, key.1);
+			self.last_back_config = Some(key);
+		}
+	}
+
+	fn process_back_gesture(&mut self, now: Instant) {
+		let Some(snapshot) = self.platform.back_gesture() else {
+			return;
+		};
+		if snapshot.seq == 0 {
+			return;
+		}
+		if snapshot.seq != self.last_back_gesture_seq {
+			self.last_back_gesture_seq = snapshot.seq;
+			match snapshot.phase {
+				1 => self.begin_predictive_back(snapshot.context, snapshot.progress, snapshot.seq),
+				2 => self.invoke_predictive_back(now),
+				3 => self.cancel_predictive_back(now),
+				_ => {}
+			}
+			return;
+		}
+		if snapshot.phase == 1 {
+			if let Some(gesture) = self.back_gesture.as_mut() {
+				gesture.progress = snapshot.progress.clamp(0.0, 1.0);
+				let progress = gesture.progress;
+				self.apply_predictive_progress(progress);
+			}
+		}
+	}
+
+	fn begin_predictive_back(&mut self, context_index: usize, progress: f32, seq: u64) {
+		let context = BackContext::from_index(context_index).unwrap_or_else(|| self.back_context());
+		if context == BackContext::MainMenu {
+			return;
+		}
+		let progress = progress.clamp(0.0, 1.0);
+		let _ = seq;
+		self.back_gesture = Some(ActiveBackGesture { progress });
+		if matches!(self.screen, Screen::Table(_)) {
+			let table_context = match context {
+				BackContext::TableLeaveConfirm => Some(TableBackContext::LeaveConfirm),
+				BackContext::TableTokenPanel => Some(TableBackContext::TokenPanel),
+				BackContext::TableRules => Some(TableBackContext::Rules),
+				BackContext::TableDefault => Some(TableBackContext::Default),
+				_ => None,
+			};
+			let Some(table_context) = table_context else {
+				return;
+			};
+			if let Screen::Table(table) = &mut self.screen {
+				table.predictive_back_started(table_context, progress);
+			}
+			return;
+		}
+		if matches!(self.screen, Screen::Menu) {
+			return;
+		}
+		let start = self.screen_alpha().clamp(0.0, 1.0);
+		let alpha = start * (1.0 - outline::smoothstep(progress));
+		self.screen_transition = Some(ScreenTransition {
+			alpha,
+			predictive_start: start,
+			motion: ScreenMotion::Predictive,
+			finish: ScreenFinish::None,
+		});
+	}
+
+	fn apply_predictive_progress(&mut self, progress: f32) {
+		if let Screen::Table(table) = &mut self.screen {
+			table.predictive_back_progress(progress);
+			return;
+		}
+		if let Some(transition) = self.screen_transition.as_mut() {
+			if matches!(transition.motion, ScreenMotion::Predictive) {
+				transition.alpha = transition.predictive_start * (1.0 - outline::smoothstep(progress));
+			}
+		}
+	}
+
+	fn cancel_predictive_back(&mut self, now: Instant) {
+		self.back_gesture = None;
+		if let Screen::Table(table) = &mut self.screen {
+			table.predictive_back_cancelled();
+			return;
+		}
+		if matches!(self.screen, Screen::Menu) {
+			return;
+		}
+		let alpha = self.screen_alpha().clamp(0.0, 1.0);
+		if alpha >= 0.999 {
+			self.screen_transition = None;
+			return;
+		}
+		let duration = (SCREEN_FADE_SECONDS * (1.0 - alpha).max(0.25)).max(0.06);
+		self.screen_transition = Some(ScreenTransition {
+			alpha,
+			predictive_start: alpha,
+			motion: ScreenMotion::Timer {
+				from: alpha,
+				to: 1.0,
+				started: now,
+				duration,
+			},
+			finish: ScreenFinish::None,
+		});
+	}
+
+	fn invoke_predictive_back(&mut self, now: Instant) {
+		let Some(gesture) = self.back_gesture.take() else {
+			self.commit_discrete_back();
+			return;
+		};
+		if matches!(self.screen, Screen::Table(_)) {
+			if let Screen::Table(table) = &mut self.screen {
+				table.predictive_back_invoked();
+			}
+			return;
+		}
+		if matches!(self.screen, Screen::Menu) {
+			return;
+		}
+		let _ = gesture;
+		let alpha = self.screen_alpha().clamp(0.0, 1.0);
+		if alpha <= 0.001 {
+			self.finish_screen_to_menu();
+			return;
+		}
+		let duration = (SCREEN_FADE_SECONDS * alpha.max(0.25)).max(0.06);
+		self.screen_transition = Some(ScreenTransition {
+			alpha,
+			predictive_start: alpha,
+			motion: ScreenMotion::Timer {
+				from: alpha,
+				to: 0.0,
+				started: now,
+				duration,
+			},
+			finish: ScreenFinish::ToMenu,
+		});
+	}
+
+	fn commit_discrete_back(&mut self) {
+		if let Screen::Table(table) = &mut self.screen {
+			table.handle_back();
+		} else if !matches!(self.screen, Screen::Menu) {
+			self.begin_screen_close();
 		}
 	}
 
@@ -529,6 +833,10 @@ impl App {
 	/// Poll networking/bot events and perform screen transitions.
 	fn pump(&mut self) {
 		let now = Instant::now();
+		let closing_to_menu = matches!(
+			self.screen_transition,
+			Some(ScreenTransition { finish: ScreenFinish::ToMenu, .. })
+		);
 		if let Some((_, at)) = &self.toast {
 			if now.duration_since(*at) > Duration::from_secs(4) {
 				self.toast = None;
@@ -551,7 +859,7 @@ impl App {
 		}
 
 		// Host lobby.
-		if matches!(self.screen, Screen::HostLobby(_)) {
+		if !closing_to_menu && matches!(self.screen, Screen::HostLobby(_)) {
 			let Screen::HostLobby(mut lobby) = std::mem::replace(&mut self.screen, Screen::Menu) else {
 				return;
 			};
@@ -567,6 +875,7 @@ impl App {
 					}
 					HostEvent::View(view) => {
 						let seats = lobby.lobby.as_ref().map(seats_from_lobby).unwrap_or_default();
+						self.screen_transition = None;
 						self.screen = Screen::Table(TableScreen::new(TableSession::host(
 							view,
 							seats,
@@ -584,7 +893,7 @@ impl App {
 		}
 
 		// Joining (connecting and waiting for approval).
-		if matches!(self.screen, Screen::Join(_)) {
+		if !closing_to_menu && matches!(self.screen, Screen::Join(_)) {
 			let Screen::Join(mut join) = std::mem::replace(&mut self.screen, Screen::Menu) else {
 				return;
 			};
@@ -603,6 +912,7 @@ impl App {
 									invite: join.invite.clone(),
 									status: None,
 								});
+								self.begin_screen_open();
 								return;
 							}
 						}
@@ -618,7 +928,7 @@ impl App {
 		}
 
 		// Client lobby.
-		if matches!(self.screen, Screen::ClientLobby(_)) {
+		if !closing_to_menu && matches!(self.screen, Screen::ClientLobby(_)) {
 			let Screen::ClientLobby(mut lobby) = std::mem::replace(&mut self.screen, Screen::Menu) else {
 				return;
 			};
@@ -631,6 +941,7 @@ impl App {
 					ClientEvent::Lobby(state) => lobby.lobby = Some(state),
 					ClientEvent::View(view) => {
 						let seats = lobby.lobby.as_ref().map(seats_from_lobby).unwrap_or_default();
+						self.screen_transition = None;
 						self.screen = Screen::Table(TableScreen::new(TableSession::client(
 							view,
 							seats,
@@ -645,6 +956,7 @@ impl App {
 							client: None,
 							error: Some(reason),
 						});
+						self.begin_screen_open();
 						return;
 					}
 					ClientEvent::Notice(text) => {
@@ -954,6 +1266,15 @@ impl App {
 		self.pump();
 		let ctx = root.ctx().clone();
 		let now = Instant::now();
+		self.advance_screen_transition(now);
+		self.sync_back_platform();
+		self.process_back_gesture(now);
+		let target_alpha = self.screen_alpha();
+		let screen_interactive = self.screen_transition.is_none();
+		let show_base_menu = (
+			self.screen_transition.is_some()
+			&& !matches!(self.screen, Screen::Menu | Screen::Table(_))
+		);
 		let [w, _] = viewport.content_size();
 
 		// Menu-style backdrop for everything except the table.
@@ -968,9 +1289,27 @@ impl App {
 		let display_name = self.display_name.clone();
 		let platform = self.platform.clone();
 		let mut next_screen: Option<Screen> = None;
+		let mut screen_back = false;
 		let mut toast: Option<String> = None;
 		let style_before = self.card_style;
 		self.save_name_if_dirty();
+
+		if show_base_menu {
+			let mut base_name = self.display_name.clone();
+			let mut base_dirty = false;
+			let mut base_style = self.card_style;
+			let mut no_go = None;
+			menu_screen(
+				root,
+				viewport,
+				&mut base_name,
+				&mut base_dirty,
+				&mut base_style,
+				&mut no_go,
+				1.0,
+				false,
+			);
+		}
 
 		match &mut self.screen {
 			Screen::Menu => {
@@ -982,6 +1321,8 @@ impl App {
 					&mut self.prefs_dirty,
 					&mut self.card_style,
 					&mut go,
+					target_alpha,
+					screen_interactive,
 				);
 				next_screen = go;
 			}
@@ -997,12 +1338,14 @@ impl App {
 					&mut start,
 					&mut back,
 					true,
+					target_alpha,
+					screen_interactive,
 				);
 				if start {
 					let chosen = setup.clone();
 					self.start_solo(chosen);
 				} else if back {
-					next_screen = Some(Screen::Menu);
+					screen_back = true;
 				}
 			}
 			Screen::HostSetup(setup) => {
@@ -1017,31 +1360,47 @@ impl App {
 					&mut start,
 					&mut back,
 					false,
+					target_alpha,
+					screen_interactive,
 				);
 				if start {
 					let chosen = setup.clone();
 					self.start_host(chosen);
 				} else if back {
-					next_screen = Some(Screen::Menu);
+					screen_back = true;
 				}
 			}
 			Screen::HostLobby(lobby) => {
 				let mut leave = false;
-				lobby_ui(root, viewport, lobby, &mut leave, &mut toast, &platform);
+				lobby_ui(
+					root,
+					viewport,
+					lobby,
+					&mut leave,
+					&mut toast,
+					&platform,
+					target_alpha,
+					screen_interactive,
+				);
 				if leave {
-					lobby.handle.shutdown();
-					next_screen = Some(Screen::Menu);
+					screen_back = true;
 				}
 			}
 			Screen::Join(join) => {
 				let mut back = false;
 				let mut join_now = false;
-				join_ui(root, viewport, join, &mut back, &mut join_now, &platform);
+				join_ui(
+					root,
+					viewport,
+					join,
+					&mut back,
+					&mut join_now,
+					&platform,
+					target_alpha,
+					screen_interactive,
+				);
 				if back {
-					if let Some(client) = &join.client {
-						client.shutdown();
-					}
-					next_screen = Some(Screen::Menu);
+					screen_back = true;
 				} else if join_now {
 					let invite = join.invite.trim().to_string();
 					let handle = spawn_client_online(
@@ -1056,10 +1415,16 @@ impl App {
 			}
 			Screen::ClientLobby(lobby) => {
 				let mut leave = false;
-				client_lobby_ui(root, viewport, lobby, &mut leave);
+				client_lobby_ui(
+					root,
+					viewport,
+					lobby,
+					&mut leave,
+					target_alpha,
+					screen_interactive,
+				);
 				if leave {
-					lobby.handle.shutdown();
-					next_screen = Some(Screen::Menu);
+					screen_back = true;
 				}
 			}
 			Screen::Table(table) => {
@@ -1073,6 +1438,10 @@ impl App {
 		self.save_name_if_dirty();
 		if let Some(screen) = next_screen {
 			self.screen = screen;
+			self.begin_screen_open();
+		}
+		if screen_back {
+			self.begin_screen_close();
 		}
 		if let Some(text) = toast {
 			self.toast = Some((text, Instant::now()));
@@ -1239,6 +1608,29 @@ fn touch_ui() -> bool {
 	cfg!(target_os = "android") || std::env::var_os("KESSEL_TOUCH_UI").is_some()
 }
 
+fn screen_layer(
+	root: &mut egui::Ui,
+	viewport: Viewport,
+	alpha: f32,
+	interactive: bool,
+	add_contents: impl FnOnce(&mut egui::Ui),
+) {
+	let rect = viewport.content_rect();
+	let clip = root.clip_rect().intersect(rect);
+	root.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+		ui.set_clip_rect(clip);
+		ui.multiply_opacity(alpha.clamp(0.0, 1.0));
+		if interactive {
+			add_contents(ui);
+		} else {
+			let old_alpha = ui.visuals().disabled_alpha;
+			ui.visuals_mut().disabled_alpha = 1.0;
+			ui.add_enabled_ui(false, add_contents);
+			ui.visuals_mut().disabled_alpha = old_alpha;
+		}
+	});
+}
+
 fn menu_screen(
 	ui: &mut egui::Ui,
 	viewport: Viewport,
@@ -1246,144 +1638,144 @@ fn menu_screen(
 	prefs_dirty: &mut bool,
 	card_style: &mut CardStyle,
 	go: &mut Option<Screen>,
+	alpha: f32,
+	interactive: bool,
 ) {
 	let [w, h] = viewport.content_size();
 	let compact = h < 520.0;
 	let title_size = (w * 0.068).clamp(28.0, 64.0).min((h * 0.10).max(24.0));
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
-	egui::CentralPanel::default()
-	. frame(viewport.screen_frame())
-	. show(ui, |ui| {
-		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-			ui.vertical_centered(|ui| {
-				ui.add_space(if compact { 6.0 } else { (h * 0.09).max(16.0) });
-				ui.label(RichText::new("KESSEL SABACC").size(title_size).strong().color(c32(GOLD)));
-				if !compact {
-					ui
-					. label(
-						RichText::new("A game of chance, nerve and the Imperial Tax")
-						. size((font * 1.05).max(11.0))
-						. color(c32(TEXT_DIM)),
-					);
-				}
-				ui.add_space(if compact { 8.0 } else { (h * 0.055).max(14.0) });
-				egui::Frame::new()
-				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
-				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
-				. corner_radius(egui::CornerRadius::same(18))
-				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
-				. show(ui, |ui| {
-					let width = viewport.fit_width((w * 0.36).clamp(250.0, 380.0), 30.0);
-					ui.set_width(width);
-					ui.vertical(|ui| {
-						ui.label(RichText::new("Your name").size(small).color(c32(TEXT_DIM)));
-						let input_height = viewport.touch_height((font * 1.9).max(26.0));
-						if (
-							ui
-							. add_sized(
-								[width, input_height],
-								egui::TextEdit::singleline(display_name)
-								. desired_width(width)
-								. font(egui::FontId::proportional(font)),
-							)
-							. changed()
-						) {
-							*prefs_dirty = true;
-						}
-						ui.add_space(if compact { 6.0 } else { 12.0 });
-						let height = viewport.touch_height(
-							(font * 2.5).max(if compact { 27.0 } else { 32.0 }),
-						);
-						if (
-							ui
-							. add(
-								egui::Button::new(RichText::new("Solo vs Bots").size(font * 1.05).strong())
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*go = Some(Screen::SoloSetup(SetupState::default()));
-						}
-						ui.add_space(if compact { 4.0 } else { 6.0 });
-						if (
-							ui
-							. add(
-								egui::Button::new(
-									RichText::new("Host Online Game").size(font * 1.05).strong(),
-								)
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*go = Some(Screen::HostSetup(SetupState::default()));
-						}
-						ui.add_space(if compact { 4.0 } else { 6.0 });
-						if (
-							ui
-							. add(
-								egui::Button::new(RichText::new("Join Game").size(font * 1.05).strong())
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*go = (
-								Some(
-									Screen::Join(
-										JoinScreen { invite: String::new(), client: None, error: None },
-									),
-								)
-							);
-						}
-						ui.add_space(if compact { 4.0 } else { 6.0 });
-						let style_label = match *card_style {
-							CardStyle::Reference => "Cards: Reference design",
-							CardStyle::Legible => "Cards: More legible",
-						};
-						if (
-							ui
-							. add(
-								egui::Button::new(
-									RichText::new(style_label).size(font * 0.92).color(c32(GOLD)),
-								)
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*card_style = match *card_style {
-								CardStyle::Reference => CardStyle::Legible,
-								CardStyle::Legible => CardStyle::Reference,
-							};
-							*prefs_dirty = true;
-						}
-						if !compact {
-							ui.add_space(12.0);
-							ui.label(RichText::new("2-4 players  -  online tables are peer-to-peer over iroh  -  the host is the referee").size(small).color(c32(TEXT_DIM)));
-						}
-					});
-				});
-				if !compact {
-					ui.add_space(12.0);
-					ui
-					. label(
-						RichText::new("v0.1  -  desktop and Android  -  touch-ready tables")
-						. size(small)
-						. color(c32(TEXT_DIM)),
-					);
-					ui.add_space(4.0);
-					ui.add(
-						egui::Label::new(
-							RichText::new(
-								"Unofficial non-commercial fan project. Not affiliated with or endorsed by Lucasfilm or Disney.",
-							)
-							. size((small * 0.9).max(9.0))
-							. color(c32(TEXT_DIM)),
+	screen_layer(ui, viewport, alpha, interactive, |ui| {
+	egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+		ui.vertical_centered(|ui| {
+			ui.add_space(if compact { 6.0 } else { (h * 0.09).max(16.0) });
+			ui.label(RichText::new("KESSEL SABACC").size(title_size).strong().color(c32(GOLD)));
+			if !compact {
+				ui
+				. label(
+					RichText::new("A game of chance, nerve and the Imperial Tax")
+					. size((font * 1.05).max(11.0))
+					. color(c32(TEXT_DIM)),
+				);
+			}
+			ui.add_space(if compact { 8.0 } else { (h * 0.055).max(14.0) });
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
+			. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+			. corner_radius(egui::CornerRadius::same(18))
+			. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
+			. show(ui, |ui| {
+				let width = viewport.fit_width((w * 0.36).clamp(250.0, 380.0), 30.0);
+				ui.set_width(width);
+				ui.vertical(|ui| {
+					ui.label(RichText::new("Your name").size(small).color(c32(TEXT_DIM)));
+					let input_height = viewport.touch_height((font * 1.9).max(26.0));
+					if (
+						ui
+						. add_sized(
+							[width, input_height],
+							egui::TextEdit::singleline(display_name)
+							. desired_width(width)
+							. font(egui::FontId::proportional(font)),
 						)
-						. wrap(),
+						. changed()
+					) {
+						*prefs_dirty = true;
+					}
+					ui.add_space(if compact { 6.0 } else { 12.0 });
+					let height = viewport.touch_height(
+						(font * 2.5).max(if compact { 27.0 } else { 32.0 }),
 					);
-				}
+					if (
+						ui
+						. add(
+							egui::Button::new(RichText::new("Solo vs Bots").size(font * 1.05).strong())
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*go = Some(Screen::SoloSetup(SetupState::default()));
+					}
+					ui.add_space(if compact { 4.0 } else { 6.0 });
+					if (
+						ui
+						. add(
+							egui::Button::new(
+								RichText::new("Host Online Game").size(font * 1.05).strong(),
+							)
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*go = Some(Screen::HostSetup(SetupState::default()));
+					}
+					ui.add_space(if compact { 4.0 } else { 6.0 });
+					if (
+						ui
+						. add(
+							egui::Button::new(RichText::new("Join Game").size(font * 1.05).strong())
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*go = (
+							Some(
+								Screen::Join(
+									JoinScreen { invite: String::new(), client: None, error: None },
+								),
+							)
+						);
+					}
+					ui.add_space(if compact { 4.0 } else { 6.0 });
+					let style_label = match *card_style {
+						CardStyle::Reference => "Cards: Reference design",
+						CardStyle::Legible => "Cards: More legible",
+					};
+					if (
+						ui
+						. add(
+							egui::Button::new(
+								RichText::new(style_label).size(font * 0.92).color(c32(GOLD)),
+							)
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*card_style = match *card_style {
+							CardStyle::Reference => CardStyle::Legible,
+							CardStyle::Legible => CardStyle::Reference,
+						};
+						*prefs_dirty = true;
+					}
+					if !compact {
+						ui.add_space(12.0);
+						ui.label(RichText::new("2-4 players  -  online tables are peer-to-peer over iroh  -  the host is the referee").size(small).color(c32(TEXT_DIM)));
+					}
+				});
 			});
+			if !compact {
+				ui.add_space(12.0);
+				ui
+				. label(
+					RichText::new("v0.1  -  desktop and Android  -  touch-ready tables")
+					. size(small)
+					. color(c32(TEXT_DIM)),
+				);
+				ui.add_space(4.0);
+				ui.add(
+					egui::Label::new(
+						RichText::new(
+							"Unofficial non-commercial fan project. Not affiliated with or endorsed by Lucasfilm or Disney.",
+						)
+						. size((small * 0.9).max(9.0))
+						. color(c32(TEXT_DIM)),
+					)
+					. wrap(),
+				);
+			}
 		});
+	});
 	});
 }
 
@@ -1396,116 +1788,116 @@ fn setup_screen(
 	start: &mut bool,
 	back: &mut bool,
 	solo: bool,
+	alpha: f32,
+	interactive: bool,
 ) {
 	let [w, h] = viewport.content_size();
 	let compact = h < 560.0;
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	let title_size = (w * 0.04).clamp(22.0, 40.0).min((h * 0.085).max(22.0));
-	egui::CentralPanel::default()
-	. frame(viewport.screen_frame())
-	. show(ui, |ui| {
-		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-			ui.vertical_centered(|ui| {
-				ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
-				ui.label(RichText::new(title).size(title_size).strong().color(c32(GOLD)));
-				ui.add_space(if compact { 6.0 } else { 14.0 });
-				egui::Frame::new()
-				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
-				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
-				. corner_radius(egui::CornerRadius::same(18))
-				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
-				. show(ui, |ui| {
-					let width = viewport.fit_width((w * 0.42).clamp(290.0, 470.0), 24.0);
-					ui.set_width(width);
-					ui.vertical(|ui| {
-						if !compact {
-							if solo {
-								ui.label(RichText::new("You take seat 1 against bots. You draft tokens and play your own turns; bots pick from the same redacted view a human client would get.").size(small).color(c32(TEXT_DIM)));
-							} else {
-								ui.label(RichText::new("You are seat 1 and the referee. Open seats for friends (they join with your invite code) or fill them with bots. Bots act for the host machine.").size(small).color(c32(TEXT_DIM)));
-							}
-							ui.add_space(8.0);
+	screen_layer(ui, viewport, alpha, interactive, |ui| {
+	egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+		ui.vertical_centered(|ui| {
+			ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
+			ui.label(RichText::new(title).size(title_size).strong().color(c32(GOLD)));
+			ui.add_space(if compact { 6.0 } else { 14.0 });
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
+			. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+			. corner_radius(egui::CornerRadius::same(18))
+			. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
+			. show(ui, |ui| {
+				let width = viewport.fit_width((w * 0.42).clamp(290.0, 470.0), 24.0);
+				ui.set_width(width);
+				ui.vertical(|ui| {
+					if !compact {
+						if solo {
+							ui.label(RichText::new("You take seat 1 against bots. You draft tokens and play your own turns; bots pick from the same redacted view a human client would get.").size(small).color(c32(TEXT_DIM)));
+						} else {
+							ui.label(RichText::new("You are seat 1 and the referee. Open seats for friends (they join with your invite code) or fill them with bots. Bots act for the host machine.").size(small).color(c32(TEXT_DIM)));
 						}
-						ui.horizontal_wrapped(|ui| {
-							ui.label(RichText::new("Players").size(font).strong());
-							for value in [2u8, 3, 4] {
-								if (
-									ui
-									. add(ui::choice_button(
-										setup.seats == value,
-										value.to_string(),
-										font,
-										viewport,
-									))
-									. clicked()
-								) {
-									setup.seats = value;
-								}
+						ui.add_space(8.0);
+					}
+					ui.horizontal_wrapped(|ui| {
+						ui.label(RichText::new("Players").size(font).strong());
+						for value in [2u8, 3, 4] {
+							if (
+								ui
+								. add(ui::choice_button(
+									setup.seats == value,
+									value.to_string(),
+									font,
+									viewport,
+								))
+								. clicked()
+							) {
+								setup.seats = value;
 							}
-						});
-						ui.horizontal_wrapped(|ui| {
-							ui.label(RichText::new("Starting chips").size(font).strong());
-							for value in 4u8..=8 {
-								if (
-									ui
-									. add(ui::choice_button(
-										setup.chips == value,
-										value.to_string(),
-										font,
-										viewport,
-									))
-									. clicked()
-								) {
-									setup.chips = value;
-								}
-							}
-						});
-						ui.add_sized(
-							[width, viewport.touch_height(22.0)],
-							egui::Checkbox::new(
-								&mut setup.early_reveal,
-								RichText::new("Early reveal if everyone stands").size(font),
-							),
-						);
-						if !compact {
-							ui.label(RichText::new("Variant: if all players choose Stand through one full turn cycle with no draw in between, the round reveals immediately. Forced Stands count.").size(small).color(c32(TEXT_DIM)));
-							ui.add_space(6.0);
-							ui.label(
-								RichText::new("16 shift tokens, pick 3, single use.")
-								. size(small)
-								. color(c32(TEXT_DIM)),
-							);
-						}
-						ui.add_space(if compact { 6.0 } else { 12.0 });
-						let height = viewport.touch_height(
-							(font * 2.5).max(if compact { 27.0 } else { 32.0 }),
-						);
-						if (
-							ui
-							. add(
-								egui::Button::new(RichText::new(start_label).size(font * 1.05).strong())
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*start = true;
-						}
-						ui.add_space(if compact { 4.0 } else { 6.0 });
-						if (
-							ui
-							. add(
-								egui::Button::new(RichText::new("Back").size(font))
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*back = true;
 						}
 					});
+					ui.horizontal_wrapped(|ui| {
+						ui.label(RichText::new("Starting chips").size(font).strong());
+						for value in 4u8..=8 {
+							if (
+								ui
+								. add(ui::choice_button(
+									setup.chips == value,
+									value.to_string(),
+									font,
+									viewport,
+								))
+								. clicked()
+							) {
+								setup.chips = value;
+							}
+						}
+					});
+					ui.add_sized(
+						[width, viewport.touch_height(22.0)],
+						egui::Checkbox::new(
+							&mut setup.early_reveal,
+							RichText::new("Early reveal if everyone stands").size(font),
+						),
+					);
+					if !compact {
+						ui.label(RichText::new("Variant: if all players choose Stand through one full turn cycle with no draw in between, the round reveals immediately. Forced Stands count.").size(small).color(c32(TEXT_DIM)));
+						ui.add_space(6.0);
+						ui.label(
+							RichText::new("16 shift tokens, pick 3, single use.")
+							. size(small)
+							. color(c32(TEXT_DIM)),
+						);
+					}
+					ui.add_space(if compact { 6.0 } else { 12.0 });
+					let height = viewport.touch_height(
+						(font * 2.5).max(if compact { 27.0 } else { 32.0 }),
+					);
+					if (
+						ui
+						. add(
+							egui::Button::new(RichText::new(start_label).size(font * 1.05).strong())
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*start = true;
+					}
+					ui.add_space(if compact { 4.0 } else { 6.0 });
+					if (
+						ui
+						. add(
+							egui::Button::new(RichText::new("Back").size(font))
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*back = true;
+					}
 				});
 			});
 		});
+	});
 	});
 }
 
@@ -1516,6 +1908,8 @@ fn lobby_ui(
 	leave: &mut bool,
 	toast: &mut Option<String>,
 	platform: &Platform,
+	alpha: f32,
+	interactive: bool,
 ) {
 	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
@@ -1524,222 +1918,220 @@ fn lobby_ui(
 	let mut start = false;
 	let mut changed = false;
 	let mut handled_requests: Vec<u64> = Vec::new();
-	egui::CentralPanel::default()
-	. frame(viewport.screen_frame())
-	. show(ui, |ui| {
-		ui.vertical_centered(|ui| {
-			ui.add_space((h * 0.025).max(6.0));
-			ui.label(RichText::new("Hosting a table").size(title_size).strong().color(c32(GOLD)));
-			ui.add_space(8.0);
-			let Some(state) = lobby.lobby.as_ref() else {
-				ui
-				. label(
-					RichText::new("Starting the table and contacting the network...")
-					. size(font)
-					. color(c32(TEXT_DIM)),
-				);
-				return;
-			};
-			let list_height = (h - 72.0).max(120.0);
-			egui::ScrollArea::vertical()
-			. max_height(list_height)
-			. auto_shrink([false, true])
+	screen_layer(ui, viewport, alpha, interactive, |ui| {
+	ui.vertical_centered(|ui| {
+		ui.add_space((h * 0.025).max(6.0));
+		ui.label(RichText::new("Hosting a table").size(title_size).strong().color(c32(GOLD)));
+		ui.add_space(8.0);
+		let Some(state) = lobby.lobby.as_ref() else {
+			ui
+			. label(
+				RichText::new("Starting the table and contacting the network...")
+				. size(font)
+				. color(c32(TEXT_DIM)),
+			);
+			return;
+		};
+		let list_height = (h - 72.0).max(120.0);
+		egui::ScrollArea::vertical()
+		. max_height(list_height)
+		. auto_shrink([false, true])
+		. show(ui, |ui| {
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
+			. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+			. corner_radius(egui::CornerRadius::same(18))
+			. inner_margin(egui::Margin::same(if viewport.touch { 12 } else { 20 }))
 			. show(ui, |ui| {
-				egui::Frame::new()
-				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
-				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
-				. corner_radius(egui::CornerRadius::same(18))
-				. inner_margin(egui::Margin::same(if viewport.touch { 12 } else { 20 }))
-				. show(ui, |ui| {
-					let width = viewport.fit_width((w * 0.56).clamp(300.0, 640.0), 24.0);
-					ui.set_width(width);
-					ui.vertical(|ui| {
-						// Invite code.
-						ui.horizontal_wrapped(|ui| {
-							ui.label(RichText::new("Invite code").size(font).strong().color(c32(GOLD)));
-							if ui.add(ui::button("Copy invite", font, viewport)).clicked() {
-								let text = state.invite.clone();
-								if platform.has_native_clipboard() {
-									platform.copy_text(&text);
-								} else {
-									ui.ctx().copy_text(text);
-								}
-								*toast = Some("Invite code copied to the clipboard.".to_string());
+				let width = viewport.fit_width((w * 0.56).clamp(300.0, 640.0), 24.0);
+				ui.set_width(width);
+				ui.vertical(|ui| {
+					// Invite code.
+					ui.horizontal_wrapped(|ui| {
+						ui.label(RichText::new("Invite code").size(font).strong().color(c32(GOLD)));
+						if ui.add(ui::button("Copy invite", font, viewport)).clicked() {
+							let text = state.invite.clone();
+							if platform.has_native_clipboard() {
+								platform.copy_text(&text);
+							} else {
+								ui.ctx().copy_text(text);
 							}
-						});
-						egui::Frame::new()
-						. fill(Color32::from_rgba_unmultiplied(6, 8, 14, 255))
-						. stroke(egui::Stroke::new(1.0, Color32::from_rgb(60, 70, 96)))
-						. corner_radius(egui::CornerRadius::same(8))
-						. inner_margin(egui::Margin::same(10))
-						. show(ui, |ui| {
-							ui
-							. add(
-								egui::Label::new(
-									RichText::new(&state.invite)
-									. monospace()
-									. size((small * 1.05).max(10.0))
-									. color(c32(CREAM)),
-								)
-								. wrap(),
-							);
-						});
-						ui.label(RichText::new("Friends choose 'Join Game' and paste this code. Keep this window open: you are the host and referee. If you leave, the table closes.").size(small).color(c32(TEXT_DIM)));
-						ui.add_space(10.0);
+							*toast = Some("Invite code copied to the clipboard.".to_string());
+						}
+					});
+					egui::Frame::new()
+					. fill(Color32::from_rgba_unmultiplied(6, 8, 14, 255))
+					. stroke(egui::Stroke::new(1.0, Color32::from_rgb(60, 70, 96)))
+					. corner_radius(egui::CornerRadius::same(8))
+					. inner_margin(egui::Margin::same(10))
+					. show(ui, |ui| {
+						ui
+						. add(
+							egui::Label::new(
+								RichText::new(&state.invite)
+								. monospace()
+								. size((small * 1.05).max(10.0))
+								. color(c32(CREAM)),
+							)
+							. wrap(),
+						);
+					});
+					ui.label(RichText::new("Friends choose 'Join Game' and paste this code. Keep this window open: you are the host and referee. If you leave, the table closes.").size(small).color(c32(TEXT_DIM)));
+					ui.add_space(10.0);
 
-						// Join requests.
-						if !lobby.joins.is_empty() {
-							ui.label(RichText::new("Join requests").size(font).strong().color(c32(GOLD)));
-							let open_seats: Vec<u8> = (
-								state
-								. seats
-								. iter()
-								. enumerate()
-								. filter(|(index, seat)| *index > 0 && seat.kind == SeatKind::Open)
-								. map(|(index, _)| index as u8)
-								. collect()
-							);
-							for request in &lobby.joins {
-								ui.horizontal_wrapped(|ui| {
-									ui.label(RichText::new(format!(
-										"{} ({}) wants to join:",
-										request.name,
-										request.node,
-									)).size(small).color(c32(CREAM)));
-									for seat in &open_seats {
-										if (
-											ui
-											. add(ui::button(
-												format!("Admit to seat {}", seat + 1),
-												small,
-												viewport,
-											))
-											. clicked()
-										) {
-											lobby.handle.approve_join(request.request_id, *seat);
-											handled_requests.push(request.request_id);
-										}
-									}
-									if ui.add(ui::button("Decline", small, viewport)).clicked() {
-										lobby.handle.reject_join(request.request_id);
+					// Join requests.
+					if !lobby.joins.is_empty() {
+						ui.label(RichText::new("Join requests").size(font).strong().color(c32(GOLD)));
+						let open_seats: Vec<u8> = (
+							state
+							. seats
+							. iter()
+							. enumerate()
+							. filter(|(index, seat)| *index > 0 && seat.kind == SeatKind::Open)
+							. map(|(index, _)| index as u8)
+							. collect()
+						);
+						for request in &lobby.joins {
+							ui.horizontal_wrapped(|ui| {
+								ui.label(RichText::new(format!(
+									"{} ({}) wants to join:",
+									request.name,
+									request.node,
+								)).size(small).color(c32(CREAM)));
+								for seat in &open_seats {
+									if (
+										ui
+										. add(ui::button(
+											format!("Admit to seat {}", seat + 1),
+											small,
+											viewport,
+										))
+										. clicked()
+									) {
+										lobby.handle.approve_join(request.request_id, *seat);
 										handled_requests.push(request.request_id);
 									}
-								});
-							}
-							ui.add_space(8.0);
-						}
-
-						// Seats.
-						ui.label(RichText::new("Seats").size(font).strong().color(c32(GOLD)));
-						for (index, seat) in state.seats.iter().enumerate() {
-							ui.horizontal_wrapped(|ui| {
-								let (kind_text, color) = match seat.kind {
-									SeatKind::Human => (
-										if seat.connected {
-											"human - online".to_string()
-										} else {
-											"human - offline".to_string()
-										},
-										if seat.connected { GOOD } else { DANGER },
-									),
-									SeatKind::Bot => ("bot".to_string(), TEXT_DIM),
-									SeatKind::Open => ("open seat".to_string(), GOLD),
-								};
-								ui.label(RichText::new(format!(
-									"Seat {}: {} ({})",
-									index + 1,
-									if seat.name.is_empty() {
-										"empty".to_string()
-									} else {
-										seat.name.clone()
-									},
-									kind_text,
-								)).size(font).color(c32(color)));
-								if index > 0 {
-									let label = match seat.kind {
-										SeatKind::Bot => "Open seat",
-										SeatKind::Open => "Fill with bot",
-										SeatKind::Human => "Remove player",
-									};
-									if ui.add(ui::button(label, small, viewport)).clicked() {
-										let choice = if seat.kind == SeatKind::Bot {
-											SeatChoice::Open
-										} else {
-											SeatChoice::Bot
-										};
-										lobby.handle.set_seat_choice(index as u8, choice);
-									}
-								} else {
-									ui.label(RichText::new("(you)").size(small).color(c32(TEXT_DIM)));
+								}
+								if ui.add(ui::button("Decline", small, viewport)).clicked() {
+									lobby.handle.reject_join(request.request_id);
+									handled_requests.push(request.request_id);
 								}
 							});
 						}
 						ui.add_space(8.0);
+					}
 
-						// Table settings.
+					// Seats.
+					ui.label(RichText::new("Seats").size(font).strong().color(c32(GOLD)));
+					for (index, seat) in state.seats.iter().enumerate() {
 						ui.horizontal_wrapped(|ui| {
-							ui.label(RichText::new("Starting chips").size(font).strong());
-							for value in 4u8..=8 {
-								if (
-									ui
-									. add(ui::choice_button(
-										state.config.starting_chips == value,
-										value.to_string(),
-										font,
-										viewport,
-									))
-									. clicked()
-									&& state.config.starting_chips != value
-								) {
-									lobby.handle.set_config(value, state.config.early_reveal_on_all_stand);
-									changed = true;
+							let (kind_text, color) = match seat.kind {
+								SeatKind::Human => (
+									if seat.connected {
+										"human - online".to_string()
+									} else {
+										"human - offline".to_string()
+									},
+									if seat.connected { GOOD } else { DANGER },
+								),
+								SeatKind::Bot => ("bot".to_string(), TEXT_DIM),
+								SeatKind::Open => ("open seat".to_string(), GOLD),
+							};
+							ui.label(RichText::new(format!(
+								"Seat {}: {} ({})",
+								index + 1,
+								if seat.name.is_empty() {
+									"empty".to_string()
+								} else {
+									seat.name.clone()
+								},
+								kind_text,
+							)).size(font).color(c32(color)));
+							if index > 0 {
+								let label = match seat.kind {
+									SeatKind::Bot => "Open seat",
+									SeatKind::Open => "Fill with bot",
+									SeatKind::Human => "Remove player",
+								};
+								if ui.add(ui::button(label, small, viewport)).clicked() {
+									let choice = if seat.kind == SeatKind::Bot {
+										SeatChoice::Open
+									} else {
+										SeatChoice::Bot
+									};
+									lobby.handle.set_seat_choice(index as u8, choice);
 								}
+							} else {
+								ui.label(RichText::new("(you)").size(small).color(c32(TEXT_DIM)));
 							}
 						});
-						let mut early = state.config.early_reveal_on_all_stand;
+					}
+					ui.add_space(8.0);
+
+					// Table settings.
+					ui.horizontal_wrapped(|ui| {
+						ui.label(RichText::new("Starting chips").size(font).strong());
+						for value in 4u8..=8 {
+							if (
+								ui
+								. add(ui::choice_button(
+									state.config.starting_chips == value,
+									value.to_string(),
+									font,
+									viewport,
+								))
+								. clicked()
+								&& state.config.starting_chips != value
+							) {
+								lobby.handle.set_config(value, state.config.early_reveal_on_all_stand);
+								changed = true;
+							}
+						}
+					});
+					let mut early = state.config.early_reveal_on_all_stand;
+					if (
+						ui
+						. add_sized(
+							[width, viewport.touch_height(22.0)],
+							egui::Checkbox::new(
+								&mut early,
+								RichText::new("Early reveal if everyone stands").size(font),
+							),
+						)
+						. changed()
+					) {
+						lobby.handle.set_config(state.config.starting_chips, early);
+						changed = true;
+					}
+					ui.label(RichText::new("Start when every seat is either a bot or a connected player. Join requests can be admitted to open seats.").size(small).color(c32(TEXT_DIM)));
+					ui.add_space(12.0);
+					ui.horizontal_wrapped(|ui| {
+						let height = viewport.touch_height((font * 2.7).max(32.0));
 						if (
 							ui
-							. add_sized(
-								[width, viewport.touch_height(22.0)],
-								egui::Checkbox::new(
-									&mut early,
-									RichText::new("Early reveal if everyone stands").size(font),
-								),
+							. add(
+								egui::Button::new(RichText::new("Start Game").size(font * 1.05).strong())
+								. min_size(egui::vec2((width - 120.0).max(160.0), height)),
 							)
-							. changed()
+							. clicked()
 						) {
-							lobby.handle.set_config(state.config.starting_chips, early);
-							changed = true;
+							start = true;
 						}
-						ui.label(RichText::new("Start when every seat is either a bot or a connected player. Join requests can be admitted to open seats.").size(small).color(c32(TEXT_DIM)));
-						ui.add_space(12.0);
-						ui.horizontal_wrapped(|ui| {
-							let height = viewport.touch_height((font * 2.7).max(32.0));
-							if (
-								ui
-								. add(
-									egui::Button::new(RichText::new("Start Game").size(font * 1.05).strong())
-									. min_size(egui::vec2((width - 120.0).max(160.0), height)),
-								)
-								. clicked()
-							) {
-								start = true;
-							}
-							if (
-								ui
-								. add(
-									egui::Button::new(RichText::new("Close table").size(font))
-									. min_size(egui::vec2(110.0, height)),
-								)
-								. clicked()
-							) {
-								*leave = true;
-							}
-						});
+						if (
+							ui
+							. add(
+								egui::Button::new(RichText::new("Close table").size(font))
+								. min_size(egui::vec2(110.0, height)),
+							)
+							. clicked()
+						) {
+							*leave = true;
+						}
 					});
 				});
 			});
 		});
+	});
 	});
 	let _ = changed;
 	if !handled_requests.is_empty() {
@@ -1757,202 +2149,207 @@ fn join_ui(
 	back: &mut bool,
 	join_now: &mut bool,
 	platform: &Platform,
+	alpha: f32,
+	interactive: bool,
 ) {
 	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	let title_size = (w * 0.04).clamp(24.0, 40.0);
 	let compact = h < 520.0;
-	egui::CentralPanel::default()
-	. frame(viewport.screen_frame())
-	. show(ui, |ui| {
-		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-			ui.vertical_centered(|ui| {
-				ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
-				ui.label(RichText::new("Join a game").size(title_size).strong().color(c32(GOLD)));
-				ui.add_space(if compact { 8.0 } else { 14.0 });
-				egui::Frame::new()
-				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
-				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
-				. corner_radius(egui::CornerRadius::same(18))
-				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
-				. show(ui, |ui| {
-					let width = viewport.fit_width((w * 0.46).clamp(290.0, 520.0), 24.0);
-					ui.set_width(width);
-					ui.vertical(|ui| {
-						ui
-						. label(
-							RichText::new("Paste the invite code the host sent you.")
-							. size(font)
-							. color(c32(CREAM)),
-						);
-						let input_height = viewport.touch_height((font * 1.9).max(26.0));
-						ui
-						. add_sized(
-							[width, input_height],
-							egui::TextEdit::singleline(&mut join.invite)
-							. desired_width(width)
-							. font(egui::FontId::monospace(font)),
-						);
-						ui.label(RichText::new("It starts with  kessel2:  and is a long string of letters, digits and dashes. Paste it exactly as copied.").size(small).color(c32(TEXT_DIM)));
-						if platform.has_native_clipboard() {
-							ui.add_space(6.0);
-							let height = viewport.touch_height((font * 2.2).max(30.0));
-							if (
-								ui
-								. add(
-									egui::Button::new(
-										RichText::new("Paste invite from clipboard").size(font),
-									)
-									. min_size(egui::vec2(width, height)),
-								)
-								. clicked()
-							) {
-								match platform.paste_text() {
-									Some(text) if !text.trim().is_empty() => {
-										join.invite = text.trim().to_string();
-										join.error = None;
-									}
-									_ => {
-										join.error = Some("Clipboard is empty or unavailable.".to_string());
-									}
-								}
-							}
-						}
-						ui.add_space(8.0);
-						if let Some(error) = join.error.as_ref() {
-							ui.label(RichText::new(error).size(font).color(c32(DANGER)));
-							ui.add_space(4.0);
-						}
-						let height = viewport.touch_height((font * 2.7).max(32.0));
-						let busy = join.client.is_some();
-						let can_join = !busy && !join.invite.trim().is_empty();
-						if (
-							ui
-							. add_enabled(
-								can_join,
-								egui::Button::new(RichText::new("Join").size(font * 1.05).strong())
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*join_now = true;
-						}
-						if busy {
-							ui.horizontal_wrapped(|ui| {
-								ui.spinner();
-								ui
-								. label(
-									RichText::new("Contacting the host... waiting for them to admit you.")
-									. size(font)
-									. color(c32(TEXT_DIM)),
-								);
-							});
-						}
+	screen_layer(ui, viewport, alpha, interactive, |ui| {
+	egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+		ui.vertical_centered(|ui| {
+			ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
+			ui.label(RichText::new("Join a game").size(title_size).strong().color(c32(GOLD)));
+			ui.add_space(if compact { 8.0 } else { 14.0 });
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
+			. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+			. corner_radius(egui::CornerRadius::same(18))
+			. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
+			. show(ui, |ui| {
+				let width = viewport.fit_width((w * 0.46).clamp(290.0, 520.0), 24.0);
+				ui.set_width(width);
+				ui.vertical(|ui| {
+					ui
+					. label(
+						RichText::new("Paste the invite code the host sent you.")
+						. size(font)
+						. color(c32(CREAM)),
+					);
+					let input_height = viewport.touch_height((font * 1.9).max(26.0));
+					ui
+					. add_sized(
+						[width, input_height],
+						egui::TextEdit::singleline(&mut join.invite)
+						. desired_width(width)
+						. font(egui::FontId::monospace(font)),
+					);
+					ui.label(RichText::new("It starts with  kessel2:  and is a long string of letters, digits and dashes. Paste it exactly as copied.").size(small).color(c32(TEXT_DIM)));
+					if platform.has_native_clipboard() {
 						ui.add_space(6.0);
+						let height = viewport.touch_height((font * 2.2).max(30.0));
 						if (
 							ui
 							. add(
-								egui::Button::new(RichText::new("Back").size(font))
+								egui::Button::new(
+									RichText::new("Paste invite from clipboard").size(font),
+								)
 								. min_size(egui::vec2(width, height)),
 							)
 							. clicked()
 						) {
-							*back = true;
+							match platform.paste_text() {
+								Some(text) if !text.trim().is_empty() => {
+									join.invite = text.trim().to_string();
+									join.error = None;
+								}
+								_ => {
+									join.error = Some("Clipboard is empty or unavailable.".to_string());
+								}
+							}
 						}
-					});
+					}
+					ui.add_space(8.0);
+					if let Some(error) = join.error.as_ref() {
+						ui.label(RichText::new(error).size(font).color(c32(DANGER)));
+						ui.add_space(4.0);
+					}
+					let height = viewport.touch_height((font * 2.7).max(32.0));
+					let busy = join.client.is_some();
+					let can_join = !busy && !join.invite.trim().is_empty();
+					if (
+						ui
+						. add_enabled(
+							can_join,
+							egui::Button::new(RichText::new("Join").size(font * 1.05).strong())
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*join_now = true;
+					}
+					if busy {
+						ui.horizontal_wrapped(|ui| {
+							ui.spinner();
+							ui
+							. label(
+								RichText::new("Contacting the host... waiting for them to admit you.")
+								. size(font)
+								. color(c32(TEXT_DIM)),
+							);
+						});
+					}
+					ui.add_space(6.0);
+					if (
+						ui
+						. add(
+							egui::Button::new(RichText::new("Back").size(font))
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*back = true;
+					}
 				});
 			});
 		});
 	});
+	});
 }
 
-fn client_lobby_ui(ui: &mut egui::Ui, viewport: Viewport, lobby: &mut ClientLobby, leave: &mut bool) {
+fn client_lobby_ui(
+	ui: &mut egui::Ui,
+	viewport: Viewport,
+	lobby: &mut ClientLobby,
+	leave: &mut bool,
+	alpha: f32,
+	interactive: bool,
+) {
 	let [w, h] = viewport.content_size();
 	let font = theme_font(w);
 	let small = (font * 0.85).max(10.0);
 	let title_size = (w * 0.04).clamp(24.0, 40.0);
 	let compact = h < 520.0;
-	egui::CentralPanel::default()
-	. frame(viewport.screen_frame())
-	. show(ui, |ui| {
-		egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-			ui.vertical_centered(|ui| {
-				ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
-				ui.label(RichText::new("Waiting for the host").size(title_size).strong().color(c32(GOLD)));
-				ui.add_space(if compact { 8.0 } else { 14.0 });
-				egui::Frame::new()
-				. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
-				. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
-				. corner_radius(egui::CornerRadius::same(18))
-				. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
-				. show(ui, |ui| {
-					let width = viewport.fit_width((w * 0.46).clamp(280.0, 520.0), 24.0);
-					ui.set_width(width);
-					ui.vertical(|ui| {
-						if let Some(state) = lobby.lobby.as_ref() {
+	screen_layer(ui, viewport, alpha, interactive, |ui| {
+	egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+		ui.vertical_centered(|ui| {
+			ui.add_space(if compact { 6.0 } else { (h * 0.08).max(12.0) });
+			ui.label(RichText::new("Waiting for the host").size(title_size).strong().color(c32(GOLD)));
+			ui.add_space(if compact { 8.0 } else { 14.0 });
+			egui::Frame::new()
+			. fill(Color32::from_rgba_unmultiplied(12, 16, 26, 236))
+			. stroke(egui::Stroke::new(1.0, c32(GOLD_SOFT)))
+			. corner_radius(egui::CornerRadius::same(18))
+			. inner_margin(egui::Margin::same(if compact { 10 } else { 22 }))
+			. show(ui, |ui| {
+				let width = viewport.fit_width((w * 0.46).clamp(280.0, 520.0), 24.0);
+				ui.set_width(width);
+				ui.vertical(|ui| {
+					if let Some(state) = lobby.lobby.as_ref() {
+						ui.label(RichText::new(format!(
+							"You were admitted by {}. The game starts as soon as the host presses Start Game.",
+							state.host_name,
+						)).size(font).color(c32(CREAM)));
+						ui.add_space(8.0);
+						for (index, seat) in state.seats.iter().enumerate() {
+							let (kind_text, color) = match seat.kind {
+								SeatKind::Human => (
+									if seat.connected {
+									"ready".to_string()
+								} else {
+									"offline".to_string()
+								},
+									if seat.connected { GOOD } else { DANGER },
+								),
+								SeatKind::Bot => ("bot".to_string(), TEXT_DIM),
+								SeatKind::Open => ("open seat".to_string(), GOLD),
+							};
 							ui.label(RichText::new(format!(
-								"You were admitted by {}. The game starts as soon as the host presses Start Game.",
-								state.host_name,
-							)).size(font).color(c32(CREAM)));
-							ui.add_space(8.0);
-							for (index, seat) in state.seats.iter().enumerate() {
-								let (kind_text, color) = match seat.kind {
-									SeatKind::Human => (
-										if seat.connected {
-										"ready".to_string()
-									} else {
-										"offline".to_string()
-									},
-										if seat.connected { GOOD } else { DANGER },
-									),
-									SeatKind::Bot => ("bot".to_string(), TEXT_DIM),
-									SeatKind::Open => ("open seat".to_string(), GOLD),
-								};
-								ui.label(RichText::new(format!(
-									"Seat {}: {} ({})",
-									index + 1,
-									if seat.name.is_empty() {
-										"empty".to_string()
-									} else {
-										seat.name.clone()
-									},
-									kind_text,
-								)).size(font).color(c32(color)));
-							}
-						} else {
-							ui.horizontal_wrapped(|ui| {
-								ui.spinner();
-								ui
-								. label(
-									RichText::new("Admitted! Receiving the lobby...")
-									. size(font)
-									. color(c32(TEXT_DIM)),
-								);
-							});
+								"Seat {}: {} ({})",
+								index + 1,
+								if seat.name.is_empty() {
+									"empty".to_string()
+								} else {
+									seat.name.clone()
+								},
+								kind_text,
+							)).size(font).color(c32(color)));
 						}
-						ui.add_space(10.0);
-						if let Some(status) = lobby.status.as_ref() {
-							ui.label(RichText::new(status).size(font).color(c32(DANGER)));
-							ui.add_space(6.0);
-						}
-						ui.label(RichText::new("If you lose connection, the app reconnects to the same seat automatically while the host keeps the table open.").size(small).color(c32(TEXT_DIM)));
-						ui.add_space(12.0);
-						let height = viewport.touch_height((font * 2.7).max(32.0));
-						if (
+					} else {
+						ui.horizontal_wrapped(|ui| {
+							ui.spinner();
 							ui
-							. add(
-								egui::Button::new(RichText::new("Leave table").size(font))
-								. min_size(egui::vec2(width, height)),
-							)
-							. clicked()
-						) {
-							*leave = true;
-						}
-					});
+							. label(
+								RichText::new("Admitted! Receiving the lobby...")
+								. size(font)
+								. color(c32(TEXT_DIM)),
+							);
+						});
+					}
+					ui.add_space(10.0);
+					if let Some(status) = lobby.status.as_ref() {
+						ui.label(RichText::new(status).size(font).color(c32(DANGER)));
+						ui.add_space(6.0);
+					}
+					ui.label(RichText::new("If you lose connection, the app reconnects to the same seat automatically while the host keeps the table open.").size(small).color(c32(TEXT_DIM)));
+					ui.add_space(12.0);
+					let height = viewport.touch_height((font * 2.7).max(32.0));
+					if (
+						ui
+						. add(
+							egui::Button::new(RichText::new("Leave table").size(font))
+							. min_size(egui::vec2(width, height)),
+						)
+						. clicked()
+					) {
+						*leave = true;
+					}
 				});
 			});
 		});
+	});
 	});
 }
 
@@ -2015,6 +2412,16 @@ mod tests {
 			[480.0, 1110.0],
 		);
 	}
+	#[test]
+	fn back_context_indices_round_trip_and_only_menu_uses_system_back() {
+		for index in 0..=9usize {
+			let context = BackContext::from_index(index).expect("known context");
+			assert_eq!(context as usize, index);
+			assert_eq!(context.enabled(), index != 0);
+		}
+		assert!(BackContext::from_index(10).is_none());
+	}
+
 }
 
 

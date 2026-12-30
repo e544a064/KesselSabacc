@@ -1,5 +1,13 @@
 use crate::ui::Insets;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BackGesture {
+	pub seq: u64,
+	pub phase: u8,
+	pub progress: f32,
+	pub context: usize,
+}
+
 #[cfg(target_os = "android")]
 #[derive(Clone)]
 pub struct Platform {
@@ -36,6 +44,12 @@ impl Platform {
 
 	pub fn move_task_to_back(&self) -> bool {
 		false
+	}
+
+	pub fn configure_back(&self, _context: usize, _enabled: bool) {}
+
+	pub fn back_gesture(&self) -> Option<BackGesture> {
+		None
 	}
 }
 
@@ -199,6 +213,52 @@ impl Platform {
 			Some(())
 		});
 		true
+	}
+
+	pub fn configure_back(&self, context: usize, enabled: bool) {
+		let _ = self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let result = env.call_static_method(
+				class,
+				"configureBack",
+				"(Landroid/app/Activity;IZ)V",
+				&[
+					jni::objects::JValue::Object(&activity),
+					jni::objects::JValue::Int(context as i32),
+					jni::objects::JValue::Bool(u8::from(enabled)),
+				],
+			);
+			if result.is_err() {
+				let _ = env.exception_clear();
+			}
+			Some(())
+		});
+	}
+
+	pub fn back_gesture(&self) -> Option<BackGesture> {
+		self.with_env(|env| {
+			let activity = self.activity();
+			let class = bridge_class(env, &activity)?;
+			let value = (
+				env
+				. call_static_method(class, "backGestureState", "()Ljava/lang/String;", &[])
+				. ok()?
+				. l()
+				. ok()?
+			);
+			if value.is_null() {
+				return None;
+			}
+			let text = jni::objects::JString::from(value);
+			let text: String = env.get_string(&text).ok()?.into();
+			let mut parts = text.split_whitespace();
+			let seq: u64 = parts.next()?.parse().ok()?;
+			let phase: u8 = parts.next()?.parse().ok()?;
+			let progress: f32 = parts.next()?.parse().ok()?;
+			let context: usize = parts.next()?.parse().ok()?;
+			Some(BackGesture { seq, phase, progress, context })
+		})
 	}
 
 	pub fn show_fatal_error(&self, title: &str, message: &str) {

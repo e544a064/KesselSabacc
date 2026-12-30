@@ -44,6 +44,8 @@ const TOKEN_IMPACT_SECONDS: f32 = 0.38;
 const REVEAL_FLIP_SECONDS: f32 = 0.45;
 const DIE_POP_SECONDS: f32 = 0.2;
 const BANNER_FADE_SECONDS: f32 = 0.18;
+const OVERLAY_ANIM_SECONDS: f32 = 0.22;
+const OVERLAY_SLIDE_DISTANCE: f32 = 26.0;
 const FIRST_PILL_SIZE: [f32; 2] = [32.0, 14.0];
 const FIRST_PILL_FONT: f32 = 7.4;
 const FIRST_PILL_INSET: [f32; 2] = [22.0, 14.0];
@@ -248,6 +250,34 @@ struct TokenHit {
 	half: [f32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableBackContext {
+	LeaveConfirm,
+	TokenPanel,
+	Rules,
+	Default,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayKind {
+	LeaveConfirm,
+	TokenPanel,
+	Rules,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OverlayMotionKind {
+	Timer { from: f32, to: f32, started: Instant, duration: f32, close_on_finish: bool },
+	Predictive { forward: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverlayAnimation {
+	kind: OverlayKind,
+	visual: f32,
+	motion: OverlayMotionKind,
+}
+
 struct OpponentDiscardWatch {
 	seat: PlayerId,
 	family: Family,
@@ -362,6 +392,7 @@ pub struct TableScreen {
 	token_panel: bool,
 	pinned_token_tip: Option<TokenTipTarget>,
 	show_rules: bool,
+	overlay_animation: Option<OverlayAnimation>,
 	pick_selection: Vec<ShiftToken>,
 	last_token_clicked: Option<ShiftToken>,
 	pile_hover: [f32; 4],
@@ -395,6 +426,7 @@ impl TableScreen {
 			token_panel: false,
 			pinned_token_tip: None,
 			show_rules: false,
+			overlay_animation: None,
 			pick_selection: Vec::new(),
 			last_token_clicked: None,
 			pile_hover: [0.0; 4],
@@ -450,20 +482,236 @@ impl TableScreen {
 
 	pub fn handle_back(&mut self) {
 		if self.leave_confirm {
-			self.leave_confirm = false;
+			self.close_overlay(OverlayKind::LeaveConfirm);
 		} else if self.token_panel {
-			self.token_panel = false;
+			self.close_overlay(OverlayKind::TokenPanel);
 		} else if self.show_rules {
-			self.show_rules = false;
+			self.close_overlay(OverlayKind::Rules);
 		} else {
 			self.request_leave();
 		}
 	}
 
+	pub fn back_context(&self) -> TableBackContext {
+		if self.leave_confirm {
+			TableBackContext::LeaveConfirm
+		} else if self.token_panel {
+			TableBackContext::TokenPanel
+		} else if self.show_rules {
+			TableBackContext::Rules
+		} else {
+			TableBackContext::Default
+		}
+	}
+
+	pub fn predictive_back_started(&mut self, context: TableBackContext, progress: f32) {
+		let eased = outline::smoothstep(progress.clamp(0.0, 1.0));
+		match context {
+			TableBackContext::Default => {
+				self.leave_confirm = true;
+				self.token_panel = false;
+				self.show_rules = false;
+				self.overlay_animation = Some(OverlayAnimation {
+					kind: OverlayKind::LeaveConfirm,
+					visual: eased,
+					motion: OverlayMotionKind::Predictive { forward: true },
+				});
+			}
+			TableBackContext::LeaveConfirm
+			| TableBackContext::TokenPanel
+			| TableBackContext::Rules => {
+				let kind = match context {
+					TableBackContext::LeaveConfirm => OverlayKind::LeaveConfirm,
+					TableBackContext::TokenPanel => OverlayKind::TokenPanel,
+					_ => OverlayKind::Rules,
+				};
+				if !self.overlay_open(kind) {
+					return;
+				}
+				self.overlay_animation = Some(OverlayAnimation {
+					kind,
+					visual: 1.0 - eased,
+					motion: OverlayMotionKind::Predictive { forward: false },
+				});
+			}
+		}
+	}
+
+	pub fn predictive_back_progress(&mut self, progress: f32) {
+		let eased = outline::smoothstep(progress.clamp(0.0, 1.0));
+		if let Some(animation) = self.overlay_animation.as_mut() {
+			if let OverlayMotionKind::Predictive { forward } = animation.motion {
+				animation.visual = if forward { eased } else { 1.0 - eased };
+			}
+		}
+	}
+
+	pub fn predictive_back_cancelled(&mut self) {
+		let Some(animation) = self.overlay_animation else {
+			return;
+		};
+		let OverlayMotionKind::Predictive { forward } = animation.motion else {
+			return;
+		};
+		let visual = animation.visual.clamp(0.0, 1.0);
+		let (to, close_on_finish, remaining) = if forward {
+			(0.0, true, visual)
+		} else {
+			(1.0, false, 1.0 - visual)
+		};
+		let duration = (OVERLAY_ANIM_SECONDS * remaining.max(0.25)).max(0.06);
+		self.overlay_animation = Some(OverlayAnimation {
+			kind: animation.kind,
+			visual,
+			motion: OverlayMotionKind::Timer {
+				from: visual,
+				to,
+				started: Instant::now(),
+				duration,
+				close_on_finish,
+			},
+		});
+	}
+
+	pub fn predictive_back_invoked(&mut self) {
+		let Some(animation) = self.overlay_animation else {
+			return;
+		};
+		let OverlayMotionKind::Predictive { forward } = animation.motion else {
+			return;
+		};
+		let visual = animation.visual.clamp(0.0, 1.0);
+		let (to, close_on_finish, remaining) = if forward {
+			(1.0, false, 1.0 - visual)
+		} else {
+			(0.0, true, visual)
+		};
+		if remaining <= 0.001 {
+			if close_on_finish {
+				self.finish_overlay_close(animation.kind);
+			} else {
+				self.overlay_animation = None;
+			}
+			return;
+		}
+		let duration = (OVERLAY_ANIM_SECONDS * remaining.max(0.25)).max(0.06);
+		self.overlay_animation = Some(OverlayAnimation {
+			kind: animation.kind,
+			visual,
+			motion: OverlayMotionKind::Timer {
+				from: visual,
+				to,
+				started: Instant::now(),
+				duration,
+				close_on_finish,
+			},
+		});
+	}
+
+	fn overlay_open(&self, kind: OverlayKind) -> bool {
+		match kind {
+			OverlayKind::LeaveConfirm => self.leave_confirm,
+			OverlayKind::TokenPanel => self.token_panel,
+			OverlayKind::Rules => self.show_rules,
+		}
+	}
+
+	fn finish_overlay_close(&mut self, kind: OverlayKind) {
+		match kind {
+			OverlayKind::LeaveConfirm => self.leave_confirm = false,
+			OverlayKind::TokenPanel => self.token_panel = false,
+			OverlayKind::Rules => self.show_rules = false,
+		}
+		if self.overlay_animation.map(|animation| animation.kind) == Some(kind) {
+			self.overlay_animation = None;
+		}
+	}
+
+	fn open_overlay(&mut self, kind: OverlayKind) {
+		self.leave_confirm = kind == OverlayKind::LeaveConfirm;
+		self.token_panel = kind == OverlayKind::TokenPanel;
+		self.show_rules = kind == OverlayKind::Rules;
+		self.overlay_animation = Some(OverlayAnimation {
+			kind,
+			visual: 0.0,
+			motion: OverlayMotionKind::Timer {
+				from: 0.0,
+				to: 1.0,
+				started: Instant::now(),
+				duration: OVERLAY_ANIM_SECONDS,
+				close_on_finish: false,
+			},
+		});
+	}
+
+	fn close_overlay(&mut self, kind: OverlayKind) {
+		if !self.overlay_open(kind) {
+			return;
+		}
+		let visual = self.overlay_visual(kind);
+		let duration = (OVERLAY_ANIM_SECONDS * visual.max(0.25)).max(0.06);
+		self.overlay_animation = Some(OverlayAnimation {
+			kind,
+			visual,
+			motion: OverlayMotionKind::Timer {
+				from: visual,
+				to: 0.0,
+				started: Instant::now(),
+				duration,
+				close_on_finish: true,
+			},
+		});
+	}
+
+	fn overlay_visual(&self, kind: OverlayKind) -> f32 {
+		match self.overlay_animation {
+			Some(animation) if animation.kind == kind => animation.visual.clamp(0.0, 1.0),
+			_ => 1.0,
+		}
+	}
+
+	fn overlay_motion(&self, kind: OverlayKind) -> ui::WindowMotion {
+		let visual = self.overlay_visual(kind);
+		let interactive = (
+			self
+			. overlay_animation
+			. map(|animation| animation.kind != kind)
+			. unwrap_or(true)
+		);
+		ui::WindowMotion {
+			alpha: visual,
+			offset_y: (1.0 - visual) * OVERLAY_SLIDE_DISTANCE,
+			interactive,
+		}
+	}
+
+	fn advance_overlay_animation(&mut self, now: Instant) {
+		let Some(animation) = self.overlay_animation.as_mut() else {
+			return;
+		};
+		let OverlayMotionKind::Timer {
+			from,
+			to,
+			started,
+			duration,
+			close_on_finish,
+		} = animation.motion else {
+			return;
+		};
+		let progress = now.duration_since(started).as_secs_f32() / duration.max(0.001);
+		if progress < 1.0 {
+			animation.visual = from + (to - from) * outline::smoothstep(progress);
+			return;
+		}
+		let kind = animation.kind;
+		self.overlay_animation = None;
+		if close_on_finish {
+			self.finish_overlay_close(kind);
+		}
+	}
+
 	fn request_leave(&mut self) {
-		self.token_panel = false;
-		self.show_rules = false;
-		self.leave_confirm = true;
+		self.open_overlay(OverlayKind::LeaveConfirm);
 	}
 
 	pub fn render(
@@ -474,6 +722,7 @@ impl TableScreen {
 		card_style: &mut CardStyle,
 	) {
 		let now = Instant::now();
+		self.advance_overlay_animation(now);
 		let style = *card_style;
 		let banner_seq = self.session.banner.as_ref().map(|banner| banner.seq);
 		if let Some(seq) = banner_seq {
@@ -658,8 +907,10 @@ impl TableScreen {
 		self.status_banner(ctx, &layout);
 		self.host_takeover_buttons(ctx, &layout, &seats);
 		if !modal_open && !self.leave_confirm {
-			self.token_panel_window(ctx, &layout, &view, &seats, viewport);
-			self.rules_window(ctx, &layout, viewport);
+			let token_motion = self.overlay_motion(OverlayKind::TokenPanel);
+			let rules_motion = self.overlay_motion(OverlayKind::Rules);
+			self.token_panel_window(ctx, &layout, &view, &seats, viewport, token_motion);
+			self.rules_window(ctx, &layout, viewport, rules_motion);
 		}
 		if pick_modal {
 			self.token_pick_window(ctx, &view, viewport);
@@ -674,7 +925,8 @@ impl TableScreen {
 			self.summary_window(ctx, &view, &seats, viewport);
 		}
 		if self.leave_confirm {
-			self.leave_confirm_window(ctx, viewport);
+			let motion = self.overlay_motion(OverlayKind::LeaveConfirm);
+			self.leave_confirm_window(ctx, viewport, motion);
 		}
 		let overlays_blocking = (
 			modal_open || self.token_panel || self.show_rules || self.leave_confirm
@@ -2011,8 +2263,11 @@ impl TableScreen {
 						)
 						. clicked()
 					) {
-						self.show_rules = !self.show_rules;
-						self.token_panel = false;
+						if self.show_rules {
+							self.close_overlay(OverlayKind::Rules);
+						} else {
+							self.open_overlay(OverlayKind::Rules);
+						}
 					}
 					if (
 						ui
@@ -2079,8 +2334,11 @@ impl TableScreen {
 					};
 				}
 				if ui.add(button("Rules")).clicked() {
-					self.show_rules = !self.show_rules;
-					self.token_panel = false;
+					if self.show_rules {
+						self.close_overlay(OverlayKind::Rules);
+					} else {
+						self.open_overlay(OverlayKind::Rules);
+					}
 				}
 				if ui.add(button("Leave")).clicked() {
 					self.request_leave();
@@ -2296,8 +2554,11 @@ impl TableScreen {
 			});
 		});
 		if open_tokens {
-			self.token_panel = !self.token_panel;
-			self.show_rules = false;
+			if self.token_panel {
+				self.close_overlay(OverlayKind::TokenPanel);
+			} else {
+				self.open_overlay(OverlayKind::TokenPanel);
+			}
 		}
 	}
 
@@ -2385,8 +2646,11 @@ impl TableScreen {
 			ui.add(egui::Label::new(RichText::new(hint).size(hint_font).color(c32(TEXT_DIM))).wrap());
 		});
 		if open_tokens {
-			self.token_panel = !self.token_panel;
-			self.show_rules = false;
+			if self.token_panel {
+				self.close_overlay(OverlayKind::TokenPanel);
+			} else {
+				self.open_overlay(OverlayKind::TokenPanel);
+			}
 		}
 	}
 
@@ -2469,7 +2733,7 @@ impl TableScreen {
 	}
 	// ---- windows -----------------------------------------------------------------
 
-	fn leave_confirm_window(&mut self, ctx: &Context, viewport: Viewport) {
+	fn leave_confirm_window(&mut self, ctx: &Context, viewport: Viewport, motion: ui::WindowMotion) {
 		let [w, _] = viewport.content_size();
 		let font = (w / 78.0).clamp(12.0, 15.0).max(if viewport.touch { 13.0 } else { 11.0 });
 		let small = (font * 0.85).max(if viewport.touch { 11.5 } else { 10.0 });
@@ -2478,7 +2742,15 @@ impl TableScreen {
 		let button_width = ((inner_width - 8.0) * 0.5).max(80.0);
 		let mut stay = false;
 		let mut leave = false;
-		ui::modal_window(ctx, viewport, "Leave table?", 420.0, button_height, |ui, body_h| {
+		ui::animated_modal_window(
+			ctx,
+			viewport,
+			egui::Id::unique("leave_confirm_modal"),
+			"Leave table?",
+			420.0,
+			button_height,
+			motion,
+			|ui, body_h| {
 			ui::scroll_body(ui, body_h, |ui| {
 				ui
 				. add(
@@ -2502,7 +2774,8 @@ impl TableScreen {
 					. wrap(),
 				);
 			});
-		}, |ui| {
+			},
+			|ui| {
 			ui.horizontal(|ui| {
 				ui.spacing_mut().item_spacing.x = 8.0;
 				if (
@@ -2526,9 +2799,10 @@ impl TableScreen {
 					leave = true;
 				}
 			});
-		});
+			},
+		);
 		if stay {
-			self.leave_confirm = false;
+			self.close_overlay(OverlayKind::LeaveConfirm);
 		} else if leave {
 			self.leave_confirm = false;
 			self.leave_requested = true;
@@ -2877,6 +3151,7 @@ impl TableScreen {
 		view: &PlayerView,
 		seats: &[SeatDisplay],
 		viewport: Viewport,
+		motion: ui::WindowMotion,
 	) {
 		if !self.token_panel {
 			return;
@@ -2888,7 +3163,15 @@ impl TableScreen {
 		let mut close = false;
 		let mut chosen: Option<Action> = None;
 		let sheet_width = if viewport.touch { 520.0 } else { 360.0 };
-		ui::sheet_window(ctx, viewport, "Shift Tokens", sheet_width, footer_height, |ui, body_h| {
+		ui::animated_sheet_window(
+			ctx,
+			viewport,
+			egui::Id::unique("shift_tokens_sheet"),
+			"Shift Tokens",
+			sheet_width,
+			footer_height,
+			motion,
+			|ui, body_h| {
 			ui::scroll_body(ui, body_h, |ui| {
 				if view.your_tokens.is_empty() {
 					ui
@@ -2963,20 +3246,22 @@ impl TableScreen {
 					}
 				}
 			});
-		}, |ui| {
+			},
+			|ui| {
 			if ui.add(ui::button("Close", font, viewport)).clicked() {
 				close = true;
 			}
-		});
+			},
+		);
 		if let Some(action) = chosen {
 			self.session.send(action);
-			self.token_panel = false;
+			self.finish_overlay_close(OverlayKind::TokenPanel);
 		} else if close {
-			self.token_panel = false;
+			self.close_overlay(OverlayKind::TokenPanel);
 		}
 	}
 
-	fn rules_window(&mut self, ctx: &Context, layout: &Layout, viewport: Viewport) {
+	fn rules_window(&mut self, ctx: &Context, layout: &Layout, viewport: Viewport, motion: ui::WindowMotion) {
 		if !self.show_rules {
 			return;
 		}
@@ -2984,7 +3269,15 @@ impl TableScreen {
 		let small = layout.font(11.5).max(if viewport.touch { 11.5 } else { 9.5 });
 		let footer_height = viewport.button_height(font);
 		let mut close = false;
-		ui::modal_window(ctx, viewport, "Kessel Sabacc rules", 560.0, footer_height, |ui, body_h| {
+		ui::animated_modal_window(
+			ctx,
+			viewport,
+			egui::Id::unique("rules_modal"),
+			"Kessel Sabacc rules",
+			560.0,
+			footer_height,
+			motion,
+			|ui, body_h| {
 			ui::scroll_body(ui, body_h, |ui| {
 				for line in RULES_LINES {
 					ui
@@ -2995,13 +3288,15 @@ impl TableScreen {
 					ui.add_space(3.0);
 				}
 			});
-		}, |ui| {
+			},
+			|ui| {
 			if ui.add(ui::button("Close", font, viewport)).clicked() {
 				close = true;
 			}
-		});
+			},
+		);
 		if close {
-			self.show_rules = false;
+			self.close_overlay(OverlayKind::Rules);
 		}
 	}
 }
@@ -4590,20 +4885,63 @@ mod tests {
 	fn back_closes_overlays_before_asking_to_leave() {
 		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
 		let mut screen = TableScreen::new(session);
+		let finish = |screen: &mut TableScreen| {
+			screen.advance_overlay_animation(Instant::now() + Duration::from_secs(2));
+		};
 		screen.token_panel = true;
 		screen.handle_back();
-		assert!(!screen.token_panel);
+		assert!(screen.token_panel, "panel stays visible while closing animates");
 		assert!(!screen.leave_confirm);
+		finish(&mut screen);
+		assert!(!screen.token_panel);
 		screen.show_rules = true;
 		screen.handle_back();
+		assert!(screen.show_rules);
+		finish(&mut screen);
 		assert!(!screen.show_rules);
 		assert!(!screen.leave_confirm);
 		screen.handle_back();
 		assert!(screen.leave_confirm);
 		assert!(!screen.leave_requested);
+		finish(&mut screen);
+		assert!(screen.leave_confirm, "opening animation settles open");
 		screen.handle_back();
+		finish(&mut screen);
 		assert!(!screen.leave_confirm);
 		assert!(!screen.leave_requested);
+	}
+
+	#[test]
+	fn predictive_back_previews_overlay_reverse_and_default_leave_open() {
+		let session = TableSession::solo(GameConfig::default(), 1, 0).expect("solo");
+		let mut screen = TableScreen::new(session);
+		let finish = |screen: &mut TableScreen| {
+			screen.advance_overlay_animation(Instant::now() + Duration::from_secs(2));
+		};
+		screen.open_overlay(OverlayKind::TokenPanel);
+		finish(&mut screen);
+		assert!(screen.token_panel);
+		screen.predictive_back_started(TableBackContext::TokenPanel, 0.0);
+		assert!((screen.overlay_visual(OverlayKind::TokenPanel) - 1.0).abs() < 0.001);
+		screen.predictive_back_progress(1.0);
+		assert!(screen.overlay_visual(OverlayKind::TokenPanel) < 0.001);
+		screen.predictive_back_cancelled();
+		finish(&mut screen);
+		assert!(screen.token_panel);
+		assert!((screen.overlay_visual(OverlayKind::TokenPanel) - 1.0).abs() < 0.001);
+		screen.predictive_back_started(TableBackContext::TokenPanel, 1.0);
+		screen.predictive_back_invoked();
+		finish(&mut screen);
+		assert!(!screen.token_panel);
+
+		screen.predictive_back_started(TableBackContext::Default, 0.0);
+		assert!(screen.leave_confirm);
+		assert!(screen.overlay_visual(OverlayKind::LeaveConfirm) < 0.001);
+		screen.predictive_back_progress(1.0);
+		assert!((screen.overlay_visual(OverlayKind::LeaveConfirm) - 1.0).abs() < 0.001);
+		screen.predictive_back_invoked();
+		finish(&mut screen);
+		assert!(screen.leave_confirm, "invoked default back leaves confirmation open");
 	}
 	#[test]
 	fn incoming_flight_targets_only_its_pile() {

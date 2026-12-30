@@ -9,9 +9,20 @@ import android.graphics.Insets;
 import android.os.Build;
 import android.view.View;
 import android.view.WindowInsets;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 public final class PlatformBridge {
 	private static volatile int[] cachedInsets = new int[] { 0, 0, 0, 0 };
+	private static final Object BACK_LOCK = new Object();
+	private static int backSequence = 0;
+	private static int backPhase = 0;
+	private static float backProgress = 0.0f;
+	private static int backContext = 0;
+	private static boolean backEnabled = false;
+	private static OnBackInvokedCallback backCallback = null;
 
 	private PlatformBridge() {
 	}
@@ -80,6 +91,94 @@ public final class PlatformBridge {
 				}
 			}
 		});
+	}
+
+	public static void configureBack(final Activity activity, final int contextIndex, final boolean enabled) {
+		activity.runOnUiThread(new Runnable() {
+			@Override
+			public void run() {
+				synchronized (BACK_LOCK) {
+					backContext = contextIndex;
+					if (backEnabled == enabled && (backCallback != null) == enabled) {
+						return;
+					}
+					if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+						try {
+							activity.getOnBackInvokedDispatcher()
+								.unregisterOnBackInvokedCallback(backCallback);
+						} catch (RuntimeException ignored) {
+						}
+					}
+					backCallback = null;
+					backEnabled = enabled;
+					if (!enabled || Build.VERSION.SDK_INT < 33) {
+						return;
+					}
+					OnBackInvokedCallback callback;
+					if (Build.VERSION.SDK_INT >= 34) {
+						callback = new OnBackAnimationCallback() {
+							@Override
+							public void onBackStarted(BackEvent event) {
+								synchronized (BACK_LOCK) {
+									backSequence++;
+									backPhase = 1;
+									backProgress = event.getProgress();
+								}
+							}
+
+							@Override
+							public void onBackProgressed(BackEvent event) {
+								synchronized (BACK_LOCK) {
+									backPhase = 1;
+									backProgress = event.getProgress();
+								}
+							}
+
+							@Override
+							public void onBackCancelled() {
+								synchronized (BACK_LOCK) {
+									backSequence++;
+									backPhase = 3;
+									backProgress = 0.0f;
+								}
+							}
+
+							@Override
+							public void onBackInvoked() {
+								synchronized (BACK_LOCK) {
+									backSequence++;
+									backPhase = 2;
+									backProgress = 1.0f;
+								}
+							}
+						};
+					} else {
+						callback = new OnBackInvokedCallback() {
+							@Override
+							public void onBackInvoked() {
+								synchronized (BACK_LOCK) {
+									backSequence++;
+									backPhase = 2;
+									backProgress = 1.0f;
+								}
+							}
+						};
+					}
+					activity.getOnBackInvokedDispatcher()
+						.registerOnBackInvokedCallback(
+							OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+							callback
+						);
+					backCallback = callback;
+				}
+			}
+		});
+	}
+
+	public static String backGestureState() {
+		synchronized (BACK_LOCK) {
+			return backSequence + " " + backPhase + " " + backProgress + " " + backContext;
+		}
 	}
 
 	public static void moveTaskToBack(final Activity activity) {

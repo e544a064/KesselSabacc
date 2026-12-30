@@ -64,7 +64,7 @@ cd android
 # Faster emulator-only build:
 ./gradlew assembleDebug -PrustTargets=x86_64
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.kesselsabacc.game/android.app.NativeActivity
+adb shell am start -n com.kesselsabacc.game/.KesselActivity
 ```
 
 `assembleDebug` runs `cargo ndk` for `arm64-v8a`, `armeabi-v7a` and `x86_64` by default
@@ -75,17 +75,21 @@ them `assembleRelease` produces an unsigned APK.
 
 On Android:
 
-- The activity is locked to `sensorPortrait` and uses `android.app.NativeActivity` with a
-  small `PlatformBridge` Java helper for window insets, clipboard access, moving the task
-  to the back, and fatal-error dialogs.
+- The activity is locked to `sensorPortrait` and uses `KesselActivity`, a thin subclass of
+  `android.app.NativeActivity`, with a small `PlatformBridge` Java helper for window insets,
+  clipboard access, predictive back callbacks, moving the task to the back, and
+  fatal-error dialogs.
 - `identity.key` and `prefs.txt` live in the app's internal files directory
   (`AndroidApp::internal_data_path()`), not in shared storage.
 - Safe-area insets from status/navigation bars, display cutouts and the soft keyboard are
   applied to menus, table controls and every modal.
 - Pause/resume drops and recreates the wgpu surface while keeping the match in memory.
-- The Android back button closes the token sheet or rules first; on the table it opens a
-  Leave table? confirmation; from setup/join/lobby screens it returns to the main menu;
-  on the main menu it moves the task to the background so relaunching is instant.
+- Back follows a consistent stack with slide/fade animations: the token sheet and rules
+  close first; on the table back opens the Leave table? confirmation; from setup, join and
+  lobby screens it fades back to the main menu. On Android 14+ the predictive back gesture
+  scrubs these transitions interactively; on the main menu the standard system back
+  gesture is used. On older Android versions the back button plays the same transitions
+  when released, and on the main menu moves the task to the background.
 - The join screen has a **Paste invite from clipboard** button, and the host lobby copies
   invites to the Android system clipboard.
 
@@ -234,10 +238,11 @@ Covered automatically:
   draft, a client drop and reconnect to the same seat, round summaries reaching the client;
   lobby approval/decline; table-full and late-join rejection; the ignored tests exercise
   the public n0 relay + invite `kessel2:` path end to end.
-- **kessel-app (25 tests):** data-directory precedence and portable mode, prefs
+- **kessel-app (27 tests):** data-directory precedence and portable mode, prefs
   parsing/backward compatibility, action banner wording, game-over winner grammar,
   animation deadlines, presentation pacing, safe-area/modal fitting math, landscape and
-  portrait layout invariants, back-button overlay/leave-confirm ordering, discard-flight
+  portrait layout invariants, back-button overlay/leave-confirm ordering, animated
+  overlay/confirm predictive-back transitions, back-context indices, discard-flight
   previous-top/empty-pile holding, ink-field family-colored card-back placeholder rendering
   only for empty piles, round-first-player badge placement, visible-token tooltip hit
   regions and tap toggling, portrait chip-flight tile-centre geometry, scaled render-target

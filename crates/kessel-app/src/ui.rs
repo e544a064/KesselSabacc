@@ -1,7 +1,5 @@
 use egui::Align2;
 use egui::Context;
-use egui::Frame;
-use egui::Margin;
 use egui::RichText;
 use egui::ScrollArea;
 use egui::Ui;
@@ -18,14 +16,6 @@ pub struct Insets {
 }
 
 impl Insets {
-	fn clamped_edges(self) -> [i8; 4] {
-		[
-			self.left.round().clamp(0.0, 127.0) as i8,
-			self.top.round().clamp(0.0, 127.0) as i8,
-			self.right.round().clamp(0.0, 127.0) as i8,
-			self.bottom.round().clamp(0.0, 127.0) as i8,
-		]
-	}
 }
 
 /// Everything shared UI code needs to know about the current surface and input mode.
@@ -63,12 +53,6 @@ impl Viewport {
 		egui::Rect::from_min_size(min, egui::vec2(w, h))
 	}
 
-	pub fn screen_frame(&self) -> Frame {
-		let [left, top, right, bottom] = self.insets.clamped_edges();
-		Frame::new()
-		. fill(egui::Color32::TRANSPARENT)
-		. inner_margin(Margin { left, right, top, bottom })
-	}
 
 	/// Fits a preferred control width inside the safe content area with a margin on each side.
 	pub fn fit_width(&self, preferred: f32, margin: f32) -> f32 {
@@ -118,32 +102,117 @@ pub fn modal_window(
 	});
 }
 
-/// A bounded side sheet (used for the Shift Token panel) anchored inside the safe area.
-pub fn sheet_window(
+/// Slide-fade motion applied to an animated modal or sheet.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowMotion {
+	pub alpha: f32,
+	pub offset_y: f32,
+	pub interactive: bool,
+}
+
+impl Default for WindowMotion {
+	fn default() -> WindowMotion {
+		WindowMotion { alpha: 1.0, offset_y: 0.0, interactive: true }
+	}
+}
+
+/// Centered modal with an explicit slide-fade transform for predictive-back animations.
+pub fn animated_modal_window(
 	ctx: &Context,
 	viewport: Viewport,
+	area_id: egui::Id,
 	title: impl Into<String>,
 	preferred_width: f32,
 	footer_height: f32,
+	motion: WindowMotion,
 	add_body: impl FnOnce(&mut Ui, f32),
 	add_footer: impl FnOnce(&mut Ui),
 ) {
+	let [offset_x, offset_y] = viewport.content_center_offset();
+	animated_window(
+		ctx,
+		viewport,
+		area_id,
+		title.into(),
+		preferred_width,
+		footer_height,
+		Align2::CENTER_CENTER,
+		[offset_x, offset_y],
+		motion,
+		add_body,
+		add_footer,
+	);
+}
+
+/// Bottom-left sheet with an explicit slide-fade transform for predictive-back animations.
+pub fn animated_sheet_window(
+	ctx: &Context,
+	viewport: Viewport,
+	area_id: egui::Id,
+	title: impl Into<String>,
+	preferred_width: f32,
+	footer_height: f32,
+	motion: WindowMotion,
+	add_body: impl FnOnce(&mut Ui, f32),
+	add_footer: impl FnOnce(&mut Ui),
+) {
+	let offset = [12.0 + viewport.insets.left, -12.0 - viewport.insets.bottom];
+	animated_window(
+		ctx,
+		viewport,
+		area_id,
+		title.into(),
+		preferred_width,
+		footer_height,
+		Align2::LEFT_BOTTOM,
+		offset,
+		motion,
+		add_body,
+		add_footer,
+	);
+}
+
+fn animated_window(
+	ctx: &Context,
+	viewport: Viewport,
+	area_id: egui::Id,
+	title: String,
+	preferred_width: f32,
+	footer_height: f32,
+	anchor: Align2,
+	anchor_offset: [f32; 2],
+	motion: WindowMotion,
+	add_body: impl FnOnce(&mut Ui, f32),
+	add_footer: impl FnOnce(&mut Ui),
+) {
+	let alpha = motion.alpha.clamp(0.0, 1.0);
+	if alpha <= 0.001 {
+		return;
+	}
 	let width = viewport.fit_width(preferred_width, 14.0);
 	let content_height = viewport.content_size()[1];
 	let available_height = (content_height - 20.0).max(140.0);
 	let body_height = (available_height - MODAL_WINDOW_CHROME - footer_height).max(64.0);
-	let offset = [12.0 + viewport.insets.left, -12.0 - viewport.insets.bottom];
-	egui::Window::new(title.into())
-	. collapsible(false)
-	. resizable(false)
-	. anchor(Align2::LEFT_BOTTOM, offset)
-	. max_height(available_height)
-	. constrain_to(viewport.content_rect())
+	let style = ctx.global_style();
+	let frame = egui::Frame::window(&style);
+	egui::Area::new(area_id)
+	. order(egui::Order::Middle)
+	. anchor(anchor, [anchor_offset[0], anchor_offset[1] + motion.offset_y])
+	. constrain(false)
+	. movable(false)
+	. interactable(motion.interactive)
 	. show(ctx, |ui| {
-		ui.set_width(width);
-		add_body(ui, body_height);
-		ui.add_space(6.0);
-		add_footer(ui);
+		ui.multiply_opacity(alpha);
+		frame.show(ui, |ui| {
+			ui.set_width(width);
+			ui.vertical(|ui| {
+				ui.label(RichText::new(&title).size(16.0).strong());
+				ui.separator();
+				add_body(ui, body_height);
+				ui.add_space(6.0);
+				add_footer(ui);
+			});
+		});
 	});
 }
 

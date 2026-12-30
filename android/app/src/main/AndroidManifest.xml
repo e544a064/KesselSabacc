@@ -9,14 +9,14 @@
 
 	<application
 		android:allowBackup="false"
-		android:enableOnBackInvokedCallback="false"
+		android:enableOnBackInvokedCallback="true"
 		android:icon="@mipmap/ic_launcher"
 		android:label="Kessel Sabacc"
 		android:roundIcon="@mipmap/ic_launcher_round"
 		android:theme="@style/AppTheme">
 
 		<activity
-			android:name="android.app.NativeActivity"
+			android:name=".KesselActivity"
 			android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale"
 			android:exported="true"
 			android:launchMode="singleTask"
