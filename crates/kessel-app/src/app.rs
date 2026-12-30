@@ -57,6 +57,8 @@ const ANDROID_MIN_RENDER_SCALE: f32 = 0.5;
 const ANDROID_RENDER_SCALE_STEP: f32 = 0.1;
 const ANDROID_SLOW_FRAME_SECONDS: f32 = 0.0178;
 const SCREEN_FADE_SECONDS: f32 = 0.20;
+const SCREEN_SLIDE_FRACTION: f32 = 0.32;
+const SCREEN_ZOOM: f32 = 0.08;
 
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,10 +111,39 @@ enum ScreenMotion {
 
 #[derive(Clone, Copy, Debug)]
 struct ScreenTransition {
-	alpha: f32,
+	progress: f32,
 	predictive_start: f32,
 	motion: ScreenMotion,
 	finish: ScreenFinish,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ForegroundMotion {
+	alpha: f32,
+	offset_x: f32,
+	scale: f32,
+}
+
+impl ForegroundMotion {
+	fn rest() -> ForegroundMotion {
+		ForegroundMotion { alpha: 1.0, offset_x: 0.0, scale: 1.0 }
+	}
+
+	fn transform(self, viewport: Viewport) -> egui::emath::TSTransform {
+		let center = viewport.content_rect().center();
+		let translation = center.to_vec2() * (1.0 - self.scale) + egui::vec2(self.offset_x, 0.0);
+		egui::emath::TSTransform::new(translation, self.scale)
+	}
+}
+
+#[derive(Default)]
+struct ScreenEvents {
+	next_screen: Option<Screen>,
+	back: bool,
+	toast: Option<String>,
+	start_solo: Option<SetupState>,
+	start_host: Option<SetupState>,
+	join_now: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -133,6 +164,7 @@ pub struct App {
 	background_kind: u8,
 	screen: Screen,
 	screen_transition: Option<ScreenTransition>,
+	screen_from: Option<Screen>,
 	back_gesture: Option<ActiveBackGesture>,
 	last_back_gesture_seq: u64,
 	last_back_config: Option<(usize, bool)>,
@@ -477,6 +509,7 @@ impl App {
 			background_kind: 1,
 			screen: Screen::Menu,
 			screen_transition: None,
+			screen_from: None,
 			back_gesture: None,
 			last_back_gesture_seq: 0,
 			last_back_config: None,
@@ -533,8 +566,11 @@ impl App {
 			self.display_name.clone(),
 			settings,
 		);
-		self.screen = Screen::HostLobby(HostLobby { handle, lobby: None, joins: Vec::new() });
-		self.begin_screen_open();
+		let previous = std::mem::replace(
+			&mut self.screen,
+			Screen::HostLobby(HostLobby { handle, lobby: None, joins: Vec::new() }),
+		);
+		self.begin_screen_open(previous);
 	}
 
 	fn start_solo(&mut self, setup: SetupState) {
@@ -547,6 +583,7 @@ impl App {
 		match TableSession::solo(config, seed_from_clock(), SOLO_BOT_DELAY_MS) {
 			Some(session) => {
 				self.screen_transition = None;
+				self.screen_from = None;
 				self.screen = Screen::Table(TableScreen::new(session));
 			}
 			None => self.show_toast("Could not start a game with those settings."),
@@ -567,17 +604,19 @@ impl App {
 		}
 	}
 
-	fn screen_alpha(&self) -> f32 {
-		self.screen_transition.map(|transition| transition.alpha).unwrap_or(1.0)
+	fn transition_progress(&self) -> f32 {
+		self.screen_transition.map(|transition| transition.progress).unwrap_or(1.0)
 	}
 
-	fn begin_screen_open(&mut self) {
+	fn begin_screen_open(&mut self, previous: Screen) {
 		if matches!(self.screen, Screen::Menu | Screen::Table(_)) {
 			self.screen_transition = None;
+			self.screen_from = None;
 			return;
 		}
+		self.screen_from = Some(previous);
 		self.screen_transition = Some(ScreenTransition {
-			alpha: 0.0,
+			progress: 0.0,
 			predictive_start: 0.0,
 			motion: ScreenMotion::Timer {
 				from: 0.0,
@@ -589,22 +628,29 @@ impl App {
 		});
 	}
 
+	fn set_screen_from_menu(&mut self) {
+		if !matches!(self.screen_from, Some(Screen::Menu)) {
+			self.screen_from = Some(Screen::Menu);
+		}
+	}
+
 	fn begin_screen_close(&mut self) {
 		if matches!(self.screen, Screen::Menu | Screen::Table(_)) {
 			return;
 		}
 		self.back_gesture = None;
-		let alpha = self.screen_alpha().clamp(0.0, 1.0);
-		if alpha <= 0.001 {
+		let progress = self.transition_progress().clamp(0.0, 1.0);
+		if progress <= 0.001 {
 			self.finish_screen_to_menu();
 			return;
 		}
-		let duration = (SCREEN_FADE_SECONDS * alpha.max(0.25)).max(0.06);
+		self.set_screen_from_menu();
+		let duration = (SCREEN_FADE_SECONDS * progress.max(0.25)).max(0.06);
 		self.screen_transition = Some(ScreenTransition {
-			alpha,
-			predictive_start: alpha,
+			progress,
+			predictive_start: progress,
 			motion: ScreenMotion::Timer {
-				from: alpha,
+				from: progress,
 				to: 0.0,
 				started: Instant::now(),
 				duration,
@@ -615,6 +661,7 @@ impl App {
 
 	fn finish_screen_to_menu(&mut self) {
 		self.screen_transition = None;
+		self.screen_from = None;
 		self.back_gesture = None;
 		self.shutdown_sessions();
 		self.screen = Screen::Menu;
@@ -632,16 +679,19 @@ impl App {
 		} = transition.motion else {
 			return;
 		};
-		let progress = now.duration_since(started).as_secs_f32() / duration.max(0.001);
-		if progress >= 1.0 {
+		let elapsed = now.duration_since(started).as_secs_f32() / duration.max(0.001);
+		if elapsed >= 1.0 {
 			match transition.finish {
 				ScreenFinish::ToMenu => self.finish_screen_to_menu(),
-				ScreenFinish::None => self.screen_transition = None,
+				ScreenFinish::None => {
+					self.screen_transition = None;
+					self.screen_from = None;
+				}
 			}
 			return;
 		}
 		if let Some(transition) = self.screen_transition.as_mut() {
-			transition.alpha = from + (to - from) * outline::smoothstep(progress);
+			transition.progress = from + (to - from) * elapsed;
 		}
 	}
 
@@ -724,10 +774,10 @@ impl App {
 		if matches!(self.screen, Screen::Menu) {
 			return;
 		}
-		let start = self.screen_alpha().clamp(0.0, 1.0);
-		let alpha = start * (1.0 - outline::smoothstep(progress));
+		let start = self.transition_progress().clamp(0.0, 1.0);
+		self.set_screen_from_menu();
 		self.screen_transition = Some(ScreenTransition {
-			alpha,
+			progress: start * (1.0 - progress),
 			predictive_start: start,
 			motion: ScreenMotion::Predictive,
 			finish: ScreenFinish::None,
@@ -741,7 +791,7 @@ impl App {
 		}
 		if let Some(transition) = self.screen_transition.as_mut() {
 			if matches!(transition.motion, ScreenMotion::Predictive) {
-				transition.alpha = transition.predictive_start * (1.0 - outline::smoothstep(progress));
+				transition.progress = transition.predictive_start * (1.0 - progress);
 			}
 		}
 	}
@@ -755,17 +805,18 @@ impl App {
 		if matches!(self.screen, Screen::Menu) {
 			return;
 		}
-		let alpha = self.screen_alpha().clamp(0.0, 1.0);
-		if alpha >= 0.999 {
+		let progress = self.transition_progress().clamp(0.0, 1.0);
+		if progress >= 0.999 {
 			self.screen_transition = None;
+			self.screen_from = None;
 			return;
 		}
-		let duration = (SCREEN_FADE_SECONDS * (1.0 - alpha).max(0.25)).max(0.06);
+		let duration = (SCREEN_FADE_SECONDS * (1.0 - progress).max(0.25)).max(0.06);
 		self.screen_transition = Some(ScreenTransition {
-			alpha,
-			predictive_start: alpha,
+			progress,
+			predictive_start: progress,
 			motion: ScreenMotion::Timer {
-				from: alpha,
+				from: progress,
 				to: 1.0,
 				started: now,
 				duration,
@@ -789,17 +840,18 @@ impl App {
 			return;
 		}
 		let _ = gesture;
-		let alpha = self.screen_alpha().clamp(0.0, 1.0);
-		if alpha <= 0.001 {
+		let progress = self.transition_progress().clamp(0.0, 1.0);
+		if progress <= 0.001 {
 			self.finish_screen_to_menu();
 			return;
 		}
-		let duration = (SCREEN_FADE_SECONDS * alpha.max(0.25)).max(0.06);
+		self.set_screen_from_menu();
+		let duration = (SCREEN_FADE_SECONDS * progress.max(0.25)).max(0.06);
 		self.screen_transition = Some(ScreenTransition {
-			alpha,
-			predictive_start: alpha,
+			progress,
+			predictive_start: progress,
 			motion: ScreenMotion::Timer {
-				from: alpha,
+				from: progress,
 				to: 0.0,
 				started: now,
 				duration,
@@ -876,6 +928,7 @@ impl App {
 					HostEvent::View(view) => {
 						let seats = lobby.lobby.as_ref().map(seats_from_lobby).unwrap_or_default();
 						self.screen_transition = None;
+						self.screen_from = None;
 						self.screen = Screen::Table(TableScreen::new(TableSession::host(
 							view,
 							seats,
@@ -906,13 +959,15 @@ impl App {
 					match event {
 						ClientEvent::Lobby(state) => {
 							if let Some(handle) = join.client.take() {
+								let invite = join.invite.clone();
+								let previous = Screen::Join(join);
 								self.screen = Screen::ClientLobby(ClientLobby {
 									handle,
 									lobby: Some(state),
-									invite: join.invite.clone(),
+									invite,
 									status: None,
 								});
-								self.begin_screen_open();
+								self.begin_screen_open(previous);
 								return;
 							}
 						}
@@ -942,6 +997,7 @@ impl App {
 					ClientEvent::View(view) => {
 						let seats = lobby.lobby.as_ref().map(seats_from_lobby).unwrap_or_default();
 						self.screen_transition = None;
+						self.screen_from = None;
 						self.screen = Screen::Table(TableScreen::new(TableSession::client(
 							view,
 							seats,
@@ -951,12 +1007,14 @@ impl App {
 					}
 					ClientEvent::Rejected(reason) | ClientEvent::Lost(reason) => {
 						self.show_toast(reason.clone());
+						let invite = lobby.invite.clone();
+						let previous = Screen::ClientLobby(lobby);
 						self.screen = Screen::Join(JoinScreen {
-							invite: lobby.invite.clone(),
+							invite,
 							client: None,
 							error: Some(reason),
 						});
-						self.begin_screen_open();
+						self.begin_screen_open(previous);
 						return;
 					}
 					ClientEvent::Notice(text) => {
@@ -1269,12 +1327,6 @@ impl App {
 		self.advance_screen_transition(now);
 		self.sync_back_platform();
 		self.process_back_gesture(now);
-		let target_alpha = self.screen_alpha();
-		let screen_interactive = self.screen_transition.is_none();
-		let show_base_menu = (
-			self.screen_transition.is_some()
-			&& !matches!(self.screen, Screen::Menu | Screen::Table(_))
-		);
 		let [w, _] = viewport.content_size();
 
 		// Menu-style backdrop for everything except the table.
@@ -1288,162 +1340,86 @@ impl App {
 		let identity = self.identity.clone();
 		let display_name = self.display_name.clone();
 		let platform = self.platform.clone();
-		let mut next_screen: Option<Screen> = None;
-		let mut screen_back = false;
-		let mut toast: Option<String> = None;
 		let style_before = self.card_style;
 		self.save_name_if_dirty();
 
-		if show_base_menu {
-			let mut base_name = self.display_name.clone();
-			let mut base_dirty = false;
-			let mut base_style = self.card_style;
-			let mut no_go = None;
-			menu_screen(
+		let mut events = ScreenEvents::default();
+		if let Some(progress) = self.screen_transition.map(|transition| transition.progress) {
+			let (older_motion, newer_motion) = foreground_motions(progress, viewport);
+			if let Some(from) = self.screen_from.as_mut() {
+				let mut base_name = self.display_name.clone();
+				let mut base_dirty = false;
+				let mut base_style = self.card_style;
+				let _ = draw_screen_foreground(
+					root,
+					viewport,
+					from,
+					older_motion,
+					&mut base_name,
+					&mut base_dirty,
+					&mut base_style,
+					&platform,
+					false,
+				);
+			}
+			let _ = draw_screen_foreground(
 				root,
 				viewport,
-				&mut base_name,
-				&mut base_dirty,
-				&mut base_style,
-				&mut no_go,
-				1.0,
+				&mut self.screen,
+				newer_motion,
+				&mut self.display_name,
+				&mut self.prefs_dirty,
+				&mut self.card_style,
+				&platform,
 				false,
 			);
-		}
-
-		match &mut self.screen {
-			Screen::Menu => {
-				let mut go: Option<Screen> = None;
-				menu_screen(
-					root,
-					viewport,
-					&mut self.display_name,
-					&mut self.prefs_dirty,
-					&mut self.card_style,
-					&mut go,
-					target_alpha,
-					screen_interactive,
-				);
-				next_screen = go;
-			}
-			Screen::SoloSetup(setup) => {
-				let mut start = false;
-				let mut back = false;
-				setup_screen(
-					root,
-					viewport,
-					setup,
-					"Solo vs Bots",
-					"Start Game",
-					&mut start,
-					&mut back,
-					true,
-					target_alpha,
-					screen_interactive,
-				);
-				if start {
-					let chosen = setup.clone();
-					self.start_solo(chosen);
-				} else if back {
-					screen_back = true;
-				}
-			}
-			Screen::HostSetup(setup) => {
-				let mut start = false;
-				let mut back = false;
-				setup_screen(
-					root,
-					viewport,
-					setup,
-					"Host Online Game",
-					"Create Table",
-					&mut start,
-					&mut back,
-					false,
-					target_alpha,
-					screen_interactive,
-				);
-				if start {
-					let chosen = setup.clone();
-					self.start_host(chosen);
-				} else if back {
-					screen_back = true;
-				}
-			}
-			Screen::HostLobby(lobby) => {
-				let mut leave = false;
-				lobby_ui(
-					root,
-					viewport,
-					lobby,
-					&mut leave,
-					&mut toast,
-					&platform,
-					target_alpha,
-					screen_interactive,
-				);
-				if leave {
-					screen_back = true;
-				}
-			}
-			Screen::Join(join) => {
-				let mut back = false;
-				let mut join_now = false;
-				join_ui(
-					root,
-					viewport,
-					join,
-					&mut back,
-					&mut join_now,
-					&platform,
-					target_alpha,
-					screen_interactive,
-				);
-				if back {
-					screen_back = true;
-				} else if join_now {
-					let invite = join.invite.trim().to_string();
-					let handle = spawn_client_online(
-						&runtime_handle,
-						identity.clone(),
-						invite,
-						display_name.clone(),
-					);
-					join.client = Some(handle);
-					join.error = None;
-				}
-			}
-			Screen::ClientLobby(lobby) => {
-				let mut leave = false;
-				client_lobby_ui(
-					root,
-					viewport,
-					lobby,
-					&mut leave,
-					target_alpha,
-					screen_interactive,
-				);
-				if leave {
-					screen_back = true;
-				}
-			}
-			Screen::Table(table) => {
+		} else if matches!(self.screen, Screen::Table(_)) {
+			if let Screen::Table(table) = &mut self.screen {
 				table.render(&ctx, out, viewport, &mut self.card_style);
 			}
+		} else {
+			events = draw_screen_foreground(
+				root,
+				viewport,
+				&mut self.screen,
+				ForegroundMotion::rest(),
+				&mut self.display_name,
+				&mut self.prefs_dirty,
+				&mut self.card_style,
+				&platform,
+				true,
+			);
 		}
 
 		if self.card_style != style_before {
 			self.prefs_dirty = true;
 		}
 		self.save_name_if_dirty();
-		if let Some(screen) = next_screen {
-			self.screen = screen;
-			self.begin_screen_open();
+		if let Some(setup) = events.start_solo {
+			self.start_solo(setup);
+		} else if let Some(setup) = events.start_host {
+			self.start_host(setup);
+		} else if events.join_now {
+			if let Screen::Join(join) = &mut self.screen {
+				let invite = join.invite.trim().to_string();
+				let handle = spawn_client_online(
+					&runtime_handle,
+					identity.clone(),
+					invite,
+					display_name.clone(),
+				);
+				join.client = Some(handle);
+				join.error = None;
+			}
 		}
-		if screen_back {
+		if let Some(screen) = events.next_screen {
+			let previous = std::mem::replace(&mut self.screen, screen);
+			self.begin_screen_open(previous);
+		}
+		if events.back {
 			self.begin_screen_close();
 		}
-		if let Some(text) = toast {
+		if let Some(text) = events.toast {
 			self.toast = Some((text, Instant::now()));
 		}
 		// Global toast.
@@ -1629,6 +1605,187 @@ fn screen_layer(
 			ui.visuals_mut().disabled_alpha = old_alpha;
 		}
 	});
+}
+
+fn foreground_motions(progress: f32, viewport: Viewport) -> (ForegroundMotion, ForegroundMotion) {
+	let t = outline::smoothstep(progress.clamp(0.0, 1.0));
+	let [w, _] = viewport.content_size();
+	let slide = w * SCREEN_SLIDE_FRACTION;
+	let older = ForegroundMotion {
+		alpha: 1.0 - t,
+		offset_x: -slide * t,
+		scale: 1.0 + SCREEN_ZOOM * t,
+	};
+	let newer = ForegroundMotion {
+		alpha: t,
+		offset_x: slide * (1.0 - t),
+		scale: 1.0 + SCREEN_ZOOM * (1.0 - t),
+	};
+	(older, newer)
+}
+
+fn draw_screen_foreground(
+	ui: &mut egui::Ui,
+	viewport: Viewport,
+	screen: &mut Screen,
+	motion: ForegroundMotion,
+	display_name: &mut String,
+	prefs_dirty: &mut bool,
+	card_style: &mut CardStyle,
+	platform: &Platform,
+	interactive: bool,
+) -> ScreenEvents {
+	if motion.alpha <= 0.001 {
+		return ScreenEvents::default();
+	}
+	let transform = motion.transform(viewport);
+	if transform == egui::emath::TSTransform::IDENTITY {
+		render_menu_screen_ui(
+			ui,
+			viewport,
+			screen,
+			display_name,
+			prefs_dirty,
+			card_style,
+			platform,
+			motion.alpha,
+			interactive,
+		)
+	} else {
+		ui
+		. with_visual_transform(transform, |ui| {
+			render_menu_screen_ui(
+				ui,
+				viewport,
+				screen,
+				display_name,
+				prefs_dirty,
+				card_style,
+				platform,
+				motion.alpha,
+				interactive,
+			)
+		})
+		. inner
+	}
+}
+
+fn render_menu_screen_ui(
+	ui: &mut egui::Ui,
+	viewport: Viewport,
+	screen: &mut Screen,
+	display_name: &mut String,
+	prefs_dirty: &mut bool,
+	card_style: &mut CardStyle,
+	platform: &Platform,
+	alpha: f32,
+	interactive: bool,
+) -> ScreenEvents {
+	let mut events = ScreenEvents::default();
+	match screen {
+		Screen::Menu => {
+			let mut go = None;
+			menu_screen(
+				ui,
+				viewport,
+				display_name,
+				prefs_dirty,
+				card_style,
+				&mut go,
+				alpha,
+				interactive,
+			);
+			events.next_screen = go;
+		}
+		Screen::SoloSetup(setup) => {
+			let mut start = false;
+			let mut back = false;
+			setup_screen(
+				ui,
+				viewport,
+				setup,
+				"Solo vs Bots",
+				"Start Game",
+				&mut start,
+				&mut back,
+				true,
+				alpha,
+				interactive,
+			);
+			if start {
+				events.start_solo = Some(setup.clone());
+			} else if back {
+				events.back = true;
+			}
+		}
+		Screen::HostSetup(setup) => {
+			let mut start = false;
+			let mut back = false;
+			setup_screen(
+				ui,
+				viewport,
+				setup,
+				"Host Online Game",
+				"Create Table",
+				&mut start,
+				&mut back,
+				false,
+				alpha,
+				interactive,
+			);
+			if start {
+				events.start_host = Some(setup.clone());
+			} else if back {
+				events.back = true;
+			}
+		}
+		Screen::HostLobby(lobby) => {
+			let mut leave = false;
+			let mut toast = None;
+			lobby_ui(
+				ui,
+				viewport,
+				lobby,
+				&mut leave,
+				&mut toast,
+				platform,
+				alpha,
+				interactive,
+			);
+			if leave {
+				events.back = true;
+			}
+			events.toast = toast;
+		}
+		Screen::Join(join) => {
+			let mut back = false;
+			let mut join_now = false;
+			join_ui(
+				ui,
+				viewport,
+				join,
+				&mut back,
+				&mut join_now,
+				platform,
+				alpha,
+				interactive,
+			);
+			if back {
+				events.back = true;
+			} else if join_now {
+				events.join_now = true;
+			}
+		}
+		Screen::ClientLobby(lobby) => {
+			let mut leave = false;
+			client_lobby_ui(ui, viewport, lobby, &mut leave, alpha, interactive);
+			if leave {
+				events.back = true;
+			}
+		}
+		Screen::Table(_) => {}
+	}
+	events
 }
 
 fn menu_screen(
@@ -2420,6 +2577,41 @@ mod tests {
 			assert_eq!(context.enabled(), index != 0);
 		}
 		assert!(BackContext::from_index(10).is_none());
+	}
+
+	#[test]
+	fn foreground_transition_slides_fades_and_zooms_both_screens() {
+		let viewport = Viewport::new([1280.0, 760.0], Default::default(), false);
+		let (older, newer) = foreground_motions(0.0, viewport);
+		assert_eq!(older, ForegroundMotion { alpha: 1.0, offset_x: 0.0, scale: 1.0 });
+		assert_eq!(newer.alpha, 0.0);
+		assert!(newer.offset_x > 0.0);
+		assert!(newer.scale > 1.0);
+
+		let (older, newer) = foreground_motions(1.0, viewport);
+		assert_eq!(older.alpha, 0.0);
+		assert!(older.offset_x < 0.0);
+		assert!(older.scale > 1.0);
+		assert_eq!(newer, ForegroundMotion { alpha: 1.0, offset_x: 0.0, scale: 1.0 });
+
+		for progress in [0.1, 0.35, 0.5, 0.8] {
+			let (older, newer) = foreground_motions(progress, viewport);
+			assert!(older.alpha > 0.0 && older.alpha < 1.0);
+			assert!(newer.alpha > 0.0 && newer.alpha < 1.0);
+			assert!((older.alpha + newer.alpha - 1.0).abs() < 1e-5);
+			assert!(older.offset_x < 0.0);
+			assert!(newer.offset_x > 0.0);
+			assert!(older.scale > 1.0 && newer.scale > 1.0);
+		}
+
+		let (early_old, early_new) = foreground_motions(0.2, viewport);
+		let (late_old, late_new) = foreground_motions(0.8, viewport);
+		assert!(early_old.alpha > late_old.alpha);
+		assert!(early_old.offset_x > late_old.offset_x);
+		assert!(early_old.scale < late_old.scale);
+		assert!(early_new.alpha < late_new.alpha);
+		assert!(early_new.offset_x > late_new.offset_x);
+		assert!(early_new.scale > late_new.scale);
 	}
 
 }

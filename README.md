@@ -88,10 +88,11 @@ On Android:
 - Pause/resume drops and recreates the wgpu surface while keeping the match in memory.
 - Back follows a consistent stack with slide/fade animations: the token sheet and rules
   close first; on the table back opens the Leave table? confirmation; from setup, join and
-  lobby screens it fades back to the main menu. On Android 14+ the predictive back gesture
-  scrubs these transitions interactively; on the main menu the standard system back
-  gesture is used. On older Android versions the back button plays the same transitions
-  when released, and on the main menu moves the task to the background.
+  lobby screens the foreground slides and zooms away while the menu foreground slides and
+  zooms in over the shared backdrop. On Android 14+ the predictive back gesture scrubs
+  these transitions interactively; on the main menu the standard system back gesture is
+  used. On older Android versions the back button plays the same transitions when released,
+  and on the main menu moves the task to the background.
 - The join screen has a **Paste invite from clipboard** button, and the host lobby copies
   invites to the Android system clipboard.
 
